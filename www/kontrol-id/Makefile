@@ -1,6 +1,6 @@
 PORTNAME=	kontrol-id
 PORTVERSION=	5.4.23
-PORTREVISION=	22
+PORTREVISION=	34
 DISTVERSIONPREFIX=	v
 CATEGORIES=	www
 GH_ACCOUNT=	kontrol-br
@@ -22,7 +22,7 @@ CONFLICTS_INSTALL=	e2guardian* Kontrol-pkg-E2guardian54*
 LIB_DEPENDS=	libpcre.so:devel/pcre
 
 USES=		autoreconf compiler:c++11-lang libtool localbase \
-		pkgconfig python
+		pkgconfig python:patch
 USE_GITHUB=	yes
 #BINARY_ALIAS=	autom4te2.72=autom4te-2.72
 
@@ -106,14 +106,22 @@ PLIST_SUB+=	SCANNERS="@comment " CLAMD="@comment " ICAP="@comment " \
 SUB_FILES=	pkg-message
 
 post-patch:
+	@${PYTHON_CMD} ${FILESDIR}/kontrol_messages.py \
+		${WRKSRC}/data/languages ${FILESDIR}/kontrol_messages.json
 	@${CP} ${FILESDIR}/kontrol_negotiate.cpp \
 		${WRKSRC}/src/authplugins/kontrol_negotiate.cpp
 	@${CP} ${FILESDIR}/kontrol_ntlm.cpp \
 		${WRKSRC}/src/authplugins/kontrol_ntlm.cpp
 	@${CP} ${FILESDIR}/kontrol_basic.cpp \
 		${WRKSRC}/src/authplugins/kontrol_basic.cpp
+	@${CP} ${FILESDIR}/kontrol_basic_credentials.hpp \
+		${WRKSRC}/src/authplugins/kontrol_basic_credentials.hpp
 	@${CP} ${FILESDIR}/kontrol_identity.cpp \
 		${WRKSRC}/src/authplugins/kontrol_identity.cpp
+	@${CP} ${FILESDIR}/kontrol_identity_scope.hpp \
+		${WRKSRC}/src/authplugins/kontrol_identity_scope.hpp
+	@${CP} ${FILESDIR}/kontrol_portal.hpp \
+		${WRKSRC}/src/authplugins/kontrol_portal.hpp
 
 post-install:
 	@${MV} ${STAGEDIR}${PREFIX}/sbin/e2guardian \

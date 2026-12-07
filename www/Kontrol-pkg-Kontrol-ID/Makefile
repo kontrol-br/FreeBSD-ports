@@ -1,8 +1,7 @@
 # $FreeBSD$
 
 PORTNAME=	Kontrol-pkg-Kontrol-ID
-PORTVERSION=	0.5.0
-PORTREVISION=	76
+PORTVERSION=	0.6.0
 CATEGORIES=	www
 MASTER_SITES=	# empty
 DISTFILES=	# empty
@@ -13,7 +12,7 @@ COMMENT=	Standalone authenticated secure web gateway for Kontrol
 
 LICENSE=	APACHE20
 
-RUN_DEPENDS=	kontrol-id>=5.4.23_22:www/kontrol-id \
+RUN_DEPENDS=	kontrol-id>=5.4.23_34:www/kontrol-id \
 		${LOCALBASE}/share/certs/ca-root-nss.crt:security/ca_root_nss \
 		${LOCALBASE}/bin/qjsc:lang/quickjs \
 		samba416>=4.16:net/samba416
@@ -63,9 +62,27 @@ do-install:
 		${STAGEDIR}${PREFIX}/libexec/kontrol-basic-auth
 	${INSTALL_SCRIPT} ${FILESDIR}${PREFIX}/libexec/kontrol-id-policy-sync.php \
 		${STAGEDIR}${PREFIX}/libexec/kontrol-id-policy-sync.php
+	${INSTALL_SCRIPT} ${FILESDIR}${PREFIX}/libexec/kontrol-id-access.php \
+		${STAGEDIR}${PREFIX}/libexec
+	${INSTALL_SCRIPT} ${FILESDIR}${PREFIX}/etc/rc.d/kontrol_id_access \
+		${STAGEDIR}${PREFIX}/etc/rc.d
+	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id_access.inc \
+		${FILESDIR}${PREFIX}/pkg/kontrol_id_directory.inc \
+		${FILESDIR}${PREFIX}/pkg/kontrol_id_mobile.inc \
+		${FILESDIR}${PREFIX}/pkg/kontrol_id_table.inc \
+		${FILESDIR}${PREFIX}/pkg/kontrol_id_iot.inc \
+		${STAGEDIR}${PREFIX}/pkg
+	${INSTALL_DATA} ${FILESDIR}${PREFIX}/www/kontrol_id_access.php \
+		${FILESDIR}${PREFIX}/www/kontrol_id_directory.php \
+		${FILESDIR}${PREFIX}/www/kontrol_id_iot.php \
+		${STAGEDIR}${PREFIX}/www
+	${INSTALL_DATA} ${FILESDIR}${PREFIX}/www/kontrol_id_capport.php \
+		${STAGEDIR}${PREFIX}/www
 	${INSTALL_SCRIPT} ${WRKDIR}/kontrol_id_winbind \
 		${STAGEDIR}${PREFIX}/etc/rc.d
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id.inc \
+		${STAGEDIR}${PREFIX}/pkg
+	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id_station_identity.inc \
 		${STAGEDIR}${PREFIX}/pkg
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id.xml \
 		${STAGEDIR}${PREFIX}/pkg
@@ -97,11 +114,15 @@ do-install:
 		${STAGEDIR}${PREFIX}/www
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/www/kontrol_id_provisioner.php \
 		${STAGEDIR}${PREFIX}/www
+	${INSTALL_DATA} ${FILESDIR}/linux/kontrol-id-ca-linux.py.template \
+		${STAGEDIR}${PREFIX}/pkg
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/www/kontrol_id_unenrollment.php \
 		${STAGEDIR}${PREFIX}/www
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/www/kontrol-id/index.html \
+		${FILESDIR}${PREFIX}/www/kontrol-id/directory.js \
 		${STAGEDIR}${PREFIX}/www/kontrol-id
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/www/kontrol-id/Kontrol-ID-Provisioner.exe \
+		${FILESDIR}${PREFIX}/www/kontrol-id/Kontrol-ID-Provisioner.exe.version \
 		${STAGEDIR}${PREFIX}/www/kontrol-id
 	${INSTALL_DATA} ${FILESDIR}/etc/inc/priv/kontrol_id.priv.inc \
 		${STAGEDIR}/etc/inc/priv

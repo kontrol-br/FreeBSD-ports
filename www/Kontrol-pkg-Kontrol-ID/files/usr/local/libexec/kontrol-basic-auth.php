@@ -22,6 +22,9 @@ stream_set_blocking(STDIN, true);
 $positive_cache = array();
 $positive_cache_ttl = 60;
 $positive_cache_limit = 256;
+$config_path = g_get('conf_path') . '/config.xml';
+$config_revision = null;
+$last_check = null;
 while (($line = fgets(STDIN)) !== false) {
 	$line = rtrim($line, "\r\n");
 	$parts = preg_split('/\s+/', $line, 2);
@@ -34,11 +37,36 @@ while (($line = fgets(STDIN)) !== false) {
 	$username = rawurldecode($parts[0]);
 	$password = rawurldecode($parts[1]);
 	$now = time();
+	// write_config() atomically replaces config.xml. Refresh a long-lived
+	// helper at most once per active second, before trusting a cached login.
+	if ($now !== $last_check) {
+		$last_check = $now;
+		clearstatcache(true, $config_path);
+		$stat = @stat($config_path);
+		$revision = $stat ? [$stat['ino'], $stat['mtime'], $stat['size']] : null;
+		if ($revision === null || $revision !== $config_revision) {
+			$positive_cache = array();
+			$config_revision = null;
+			$snapshot = $revision === null ? null : parse_xml_config($config_path, [g_get('xml_rootobj')]);
+			if (is_array($snapshot) && !empty($snapshot['system']) && is_array(config_set_path('', $snapshot))) {
+				$userindex = index_users();
+				$groupindex = index_groups();
+				$config_revision = $revision;
+			}
+			unset($snapshot);
+		}
+	}
+	if ($config_revision === null) {
+		echo "ERR message=Authentication%20failed\n";
+		flush();
+		continue;
+	}
 	$cache_key = hash('sha256', $username . "\0" . $password);
 	$authenticated = isset($positive_cache[$cache_key]) &&
 		$positive_cache[$cache_key] >= $now;
 	if (!$authenticated) {
 		unset($positive_cache[$cache_key]);
+		unset($_SESSION['ldapdn']);
 		$authenticated = kontrol_id_authenticate_basic($username, $password);
 		if ($authenticated) {
 			if (count($positive_cache) >= $positive_cache_limit) {

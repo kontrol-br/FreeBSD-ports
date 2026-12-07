@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Kontrol-ID Linux CA Provisioner. No enrollment, daemon or proxy changes."""
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+
+CA_PEM_B64 = "@@CA_PEM_B64@@"
+CA_SHA256 = "@@CA_SHA256@@"
+PORTAL_URL_B64 = "@@PORTAL_URL_B64@@"
+VERSION = "0.5.0.79"
+STATE_ROOT = Path("/var/lib/kontrol-id-ca")
+
+
+def certificate_fingerprint(pem):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest().upper()
+
+
+def run(command, data=None, user=None):
+    env = dict(os.environ, LC_ALL="C", LANG="C", NO_COLOR="1")
+    drop_user = None
+    if user:
+        env["HOME"] = user["home"]
+        def drop_user():
+            os.setgroups([])
+            os.setgid(user["gid"])
+            os.setuid(user["uid"])
+    result = subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=env, preexec_fn=drop_user, timeout=120)
+    if result.returncode:
+        error = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError("Falha em {}: {}".format(Path(command[0]).name, error[:1200]))
+    return result.stdout
+
+
+def atomic_write(path, data, mode=0o644):
+    path = Path(path)
+    if path.is_symlink():
+        raise RuntimeError("Recusando alterar link simbólico: " + str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".kontrol-id-", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def distribution_backend():
+    release = {}
+    for line in Path("/etc/os-release").read_text().splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            release[key] = value.strip().strip('"')
+    families = set((release.get("ID", "") + " " + release.get("ID_LIKE", "")).split())
+    if families & {"debian", "ubuntu", "linuxmint", "raspbian"}:
+        backend = ("debian", Path("/usr/local/share/ca-certificates"), "update-ca-certificates", [])
+    elif families & {"rhel", "fedora", "centos", "rocky", "almalinux"}:
+        backend = ("rhel", Path("/etc/pki/ca-trust/source/anchors"), "update-ca-trust", ["extract"])
+    else:
+        raise RuntimeError("Distribuição ainda não homologada. Suporte inicial: Debian/Ubuntu/Mint e Fedora/RHEL/Rocky/AlmaLinux.")
+    command = shutil.which(backend[2])
+    if not command:
+        raise RuntimeError("Instale o pacote ca-certificates da distribuição antes de continuar.")
+    return backend[0], backend[1], [command] + backend[3]
+
+
+def nss_certificates(database, user, certutil):
+    listing = run([certutil, "-L", "-d", "sql:" + str(database)], user=user).decode("utf-8", "replace")
+    certificates = []
+    for line in listing.splitlines():
+        match = re.match(r"^(.+?)\s+([A-Za-z]*,[A-Za-z]*,[A-Za-z]*)\s*$", line)
+        if not match:
+            continue
+        nickname, trust = match.group(1).strip(), match.group(2)
+        pem = run([certutil, "-L", "-d", "sql:" + str(database), "-n", nickname, "-a"], user=user)
+        certificates.append((nickname, trust, certificate_fingerprint(pem)))
+    return certificates
+
+
+def browser_databases(user, chromium_installed):
+    home = Path(user["home"]).resolve()
+    databases = set()
+    for root in (home / ".mozilla/firefox", home / "snap/firefox/common/.mozilla/firefox",
+                 home / ".var/app/org.mozilla.firefox/.mozilla/firefox"):
+        if root.is_dir():
+            databases.update(path.parent.resolve() for path in root.glob("*/cert9.db"))
+    legacy, current = home / ".pki/nssdb", home / ".local/share/pki/nssdb"
+    if legacy.joinpath("cert9.db").is_file():
+        databases.add(legacy.resolve())
+    elif current.joinpath("cert9.db").is_file():
+        databases.add(current.resolve())
+    elif chromium_installed:
+        # Current Chromium retains this location when it already exists.
+        databases.add(legacy.resolve())
+    for database in databases:
+        if home != database and home not in database.parents:
+            raise RuntimeError("Banco de certificados fora da pasta do usuário: " + str(database))
+    return sorted(databases)
+
+
+def ensure_browsers_closed(users):
+    selected = {user["uid"] for user in users}
+    if not selected:
+        return
+    listing = run(["ps", "-eo", "uid=,stat=,comm="]).decode("utf-8", "replace")
+    for line in listing.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and 'Z' not in parts[1] and int(parts[0]) in selected and re.match(r"^(firefox|chromium|chrome)(-|$)", parts[2]):
+            raise RuntimeError("Feche Firefox e Chromium/Chrome do usuário selecionado e execute novamente. Nada foi alterado nesta tentativa.")
+
+
+class Installer:
+    def __init__(self, pem, fingerprint, backend, state_root=STATE_ROOT, certutil=None):
+        self.pem, self.fingerprint = pem, fingerprint
+        self.backend, self.anchor, self.update = backend
+        self.target = self.anchor / ("kontrol-id-" + fingerprint.lower() + ".crt")
+        self.state_file = Path(state_root) / (fingerprint.lower() + ".json")
+        self.certutil = certutil or shutil.which("certutil")
+
+    def state(self):
+        if self.state_file.is_symlink():
+            raise RuntimeError("Registro de instalação inválido.")
+        if not self.state_file.exists():
+            return {"version": 1, "fingerprint": self.fingerprint, "backend": self.backend,
+                    "system_owned": False, "browsers": []}
+        result = json.loads(self.state_file.read_text())
+        if result.get("fingerprint") != self.fingerprint or result.get("backend") != self.backend:
+            raise RuntimeError("Registro de instalação não corresponde à CA/distribuição.")
+        return result
+
+    def save(self, state):
+        atomic_write(self.state_file, json.dumps(state, ensure_ascii=True, indent=2).encode() + b"\n", 0o600)
+
+    @contextlib.contextmanager
+    def operation_lock(self):
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(str(self.state_file.with_suffix('.lock')), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def check_target(self):
+        if self.target.is_symlink():
+            raise RuntimeError("O destino da CA é um link simbólico; nenhuma substituição foi feita.")
+        if self.target.exists() and certificate_fingerprint(self.target.read_bytes()) != self.fingerprint:
+            raise RuntimeError("O destino contém outro certificado; nenhuma substituição foi feita.")
+
+    def install(self, users):
+        self.check_target()
+        ensure_browsers_closed(users)
+        chromium = any(shutil.which(name) for name in ("chromium", "chromium-browser", "google-chrome"))
+        plans = [(user, database) for user in users for database in browser_databases(user, chromium)]
+        if plans and not self.certutil:
+            raise RuntimeError("Para importar nos navegadores, instale libnss3-tools (Debian/Ubuntu) ou nss-tools (Fedora/RHEL). Alternativa: --system-only.")
+        state = self.state()
+        if not self.target.exists():
+            state["system_owned"] = True
+            self.save(state)
+            atomic_write(self.target, self.pem)
+        run(self.update)
+        print("CA instalada/atualizada no repositório do sistema.")
+        for user, database in plans:
+            if not database.joinpath("cert9.db").exists():
+                run([sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).mkdir(parents=True, exist_ok=True)", str(database)], user=user)
+                run([self.certutil, "-N", "--empty-password", "-d", "sql:" + str(database)], user=user)
+            all_certificates = nss_certificates(database, user, self.certutil)
+            existing = [item for item in all_certificates if item[2] == self.fingerprint]
+            if existing:
+                if not any("C" in item[1].split(",")[0] for item in existing):
+                    raise RuntimeError("A CA já existe no navegador com outra configuração de confiança. Esse registro foi preservado: " + str(database))
+                print("CA já confiável no navegador: " + str(database))
+                continue
+            nickname = "Kontrol-ID CA " + self.fingerprint
+            if any(item[0] == nickname for item in all_certificates):
+                raise RuntimeError("O nome reservado no navegador contém outro certificado; ele foi preservado.")
+            record = {"user": user, "database": str(database), "nickname": nickname}
+            if record not in state["browsers"]:
+                state["browsers"].append(record)
+                self.save(state)
+            run([self.certutil, "-A", "-d", "sql:" + str(database), "-n", nickname, "-t", "C,,", "-i", str(self.target)], user=user)
+            print("CA importada no navegador: " + str(database))
+        if not users:
+            print("Importação limitada ao sistema. Para perfis de navegador: install --browser-user NOME.")
+
+    def remove(self):
+        if not self.state_file.exists():
+            print("Nenhuma importação gerenciada por este instalador. Certificados preexistentes foram preservados.")
+            return
+        state = self.state()
+        self.check_target()
+        ensure_browsers_closed([item["user"] for item in state["browsers"]])
+        if state["browsers"] and not self.certutil:
+            raise RuntimeError("certutil é necessário para remover as importações dos navegadores.")
+        remaining = list(state["browsers"])
+        for item in list(remaining):
+            database = Path(item["database"])
+            if database.joinpath("cert9.db").exists():
+                existing = [entry for entry in nss_certificates(database, item["user"], self.certutil) if entry[0] == item["nickname"]]
+                if existing and existing[0][2] != self.fingerprint:
+                    raise RuntimeError("O certificado do navegador foi alterado; preservado: " + str(database))
+                if existing:
+                    run([self.certutil, "-D", "-d", "sql:" + str(database), "-n", item["nickname"]], user=item["user"])
+            remaining.remove(item)
+            state["browsers"] = remaining
+            self.save(state)
+        if state["system_owned"]:
+            if self.target.exists():
+                self.target.unlink()
+            run(self.update)
+        self.state_file.unlink()
+        print("Importações gerenciadas desta CA removidas. Outros certificados e dados dos navegadores foram preservados.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Kontrol-ID — instalar/remover somente a CA no Linux. Sem serviço residente ou cadastro da estação.")
+    parser.add_argument("action", choices=("install", "remove", "status", "export"), nargs="?", default="install")
+    parser.add_argument("--system-only", action="store_true", help="alterar somente a CA do sistema")
+    parser.add_argument("--browser-user", action="append", default=[], metavar="USUARIO", help="importar nos perfis Firefox/Chromium deste usuário; pode repetir")
+    parser.add_argument("--output", default="Kontrol-ID-CA.crt", help="arquivo para a ação export")
+    args = parser.parse_args()
+    if platform.system() != "Linux":
+        raise RuntimeError("Este Provisioner é específico para Linux.")
+    pem = base64.b64decode(CA_PEM_B64, validate=True)
+    if b"PRIVATE KEY" in pem or pem.count(b"BEGIN CERTIFICATE") != 1 or certificate_fingerprint(pem) != CA_SHA256:
+        raise RuntimeError("Certificado incorporado inválido. Baixe novamente pela GUI do Kontrol-ID.")
+    if args.action == "export":
+        output = Path(args.output)
+        if output.exists() or output.is_symlink():
+            raise RuntimeError("O arquivo de exportação já existe; não foi substituído.")
+        atomic_write(output, pem)
+        print("CA pública exportada: " + str(output))
+        return
+    manager = Installer(pem, CA_SHA256, distribution_backend())
+    if args.action == "status":
+        manager.check_target()
+        print("CA do sistema: " + ("arquivo presente" if manager.target.exists() else "não instalada por este arquivo"))
+        print("SHA-256: " + CA_SHA256)
+        return
+    if os.geteuid() != 0:
+        raise RuntimeError("Execute com sudo: sudo python3 {} {}".format(Path(sys.argv[0]).name, args.action))
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise RuntimeError("O comando openssl é necessário para validar a CA.")
+    constraints = run([openssl, "x509", "-noout", "-ext", "basicConstraints"], pem)
+    if b"CA:TRUE" not in constraints:
+        raise RuntimeError("O certificado incorporado não é uma autoridade certificadora.")
+    if args.action == "install":
+        run([openssl, "x509", "-noout", "-checkend", "0"], pem)
+        users = []
+        names = list(args.browser_user)
+        if not names and not args.system_only and os.environ.get("SUDO_USER") not in (None, "root"):
+            names = [os.environ["SUDO_USER"]]
+        if args.system_only and names:
+            raise RuntimeError("Escolha --system-only ou --browser-user.")
+        for name in dict.fromkeys(names):
+            account = pwd.getpwnam(name)
+            users.append({"name": name, "uid": account.pw_uid, "gid": account.pw_gid, "home": account.pw_dir})
+        with manager.operation_lock():
+            manager.install(users)
+        print("Reabra o navegador. O tráfego precisa passar pelo proxy e o fallback deve estar em Redirect to Login.")
+        print("Portal: " + base64.b64decode(PORTAL_URL_B64).decode("utf-8"))
+        print("A autenticação será feita pelo usuário no portal; este aplicativo não identifica nem cadastra a estação.")
+    else:
+        with manager.operation_lock():
+            manager.remove()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        print("ERRO: " + str(error), file=sys.stderr)
+        print("Em caso de instalação parcial, execute remove para reverter somente as importações gerenciadas.", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,56 @@
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -1142,9 +1142,11 @@
+                 if (!doAuth(checkme.auth_result, authed, filtergroup, auth_plugin, peerconn, proxysock, header, checkme,
+                             only_ip_auth,
+                             checkme.isconnect)) {
+-                    FOptionContainer *fg_ptr = currentFG();
++                    // A login redirect needs TLS termination even when this
++                    // policy group does not inspect HTTPS content.
+                     if ((checkme.auth_result == E2AUTH_REDIRECT) && checkme.isconnect &&
+-                        fg_ptr && fg_ptr->ssl_mitm) {
++                        o.enable_ssl) {
++                        checkme.nomitm = false;
+                         checkme.gomitm = true;
+                         checkme.isdone = true;
+                     } else {
+@@ -2926,6 +2928,15 @@
+     HTTPHeader *docheader = checkme.response_header;
+     bool justLog = false;
+ 
++    // Only the client TLS leg is needed to deliver the login redirect.
++    // Do not make portal availability depend on the original site's
++    // certificate, TLS implementation, DNS or upstream connection state.
++    if (checkme.auth_result == E2AUTH_REDIRECT) {
++        proxysock.close();
++        persistProxy = false;
++        checkme.upfailure = false;
++    }
++
+ //  CA intialisation now Moved into OptionContainer so now done once on start-up
+ //  instead of on every request
+ 
+@@ -3697,10 +3708,11 @@
+                     if (!doAuth(checkme.auth_result, authed, filtergroup, auth_plugin,  peerconn, proxysock,  header, checkme, true, true))
+                     {
+ 
+-                        FOptionContainer *fg_auth = currentFG();
+-                        if((checkme.auth_result == E2AUTH_REDIRECT) && fg_auth && fg_auth->ssl_mitm)
++                        // A portal response is independent of group scanning.
++                        if((checkme.auth_result == E2AUTH_REDIRECT) && o.enable_ssl)
+                         {
+-                           if(!checkme.nomitm)checkme.gomitm = true;
++                           checkme.nomitm = false;
++                           checkme.gomitm = true;
+                            checkme.isdone = true;
+                         } else {
+                            break;
+@@ -3719,7 +3731,7 @@
+                     if (checkme.log_message_no == 0)
+                         checkme.log_message_no = 103;
+                     authed = true;
+-                } else {
++                } else if (checkme.auth_result != E2AUTH_REDIRECT) {
+                     FOptionContainer *fg_trans = currentFG();
+                     if(!checkme.nomitm) checkme.nomitm = (fg_trans == nullptr || !fg_trans->ssl_mitm);
+                 }

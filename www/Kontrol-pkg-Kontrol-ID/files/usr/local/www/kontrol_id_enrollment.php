@@ -57,6 +57,8 @@ if ($failures >= 10) {
 
 $valid_authorization = false;
 $legacy_token = false;
+$metadata = array('registered_id' => '', 'station_comment' => '');
+$previous_fingerprint = '';
 $authorization_code = trim($request['authorizationCode'] ?? '');
 $code_verifier = trim($request['codeVerifier'] ?? '');
 if ($authorization_code !== '' || $code_verifier !== '') {
@@ -64,7 +66,7 @@ if ($authorization_code !== '' || $code_verifier !== '') {
 		preg_match('/^[A-Za-z0-9_-]{43,128}$/', $code_verifier)) {
 		$code_hash = hash('sha256', $authorization_code);
 		$challenge = rtrim(strtr(base64_encode(hash('sha256', $code_verifier, true)), '+/', '-_'), '=');
-		$stmt = $db->prepare('SELECT pkce_challenge,hostname,fqdn,expires_at,consumed ' .
+		$stmt = $db->prepare('SELECT pkce_challenge,hostname,fqdn,expires_at,consumed,registered_id,station_comment,previous_fingerprint ' .
 			'FROM enrollment_authorizations WHERE code_hash=:code_hash LIMIT 1');
 		$stmt->bindValue(':code_hash', $code_hash, SQLITE3_TEXT);
 		$result = $stmt->execute();
@@ -80,6 +82,10 @@ if ($authorization_code !== '' || $code_verifier !== '') {
 			$stmt->bindValue(':now', time(), SQLITE3_INTEGER);
 			$stmt->execute();
 			$valid_authorization = ($db->changes() === 1);
+			if ($valid_authorization) {
+				$metadata = kontrol_id_station_identity_fields($authorization['registered_id'], $authorization['station_comment']);
+				$previous_fingerprint = $authorization['previous_fingerprint'];
+			}
 		}
 	}
 } else {
@@ -95,6 +101,19 @@ if (!$valid_authorization) {
 	$db->close();
 	kontrol_id_api_response(403, array('ok' => false, 'error' => 'Invalid or expired enrollment authorization'));
 }
+if ($legacy_token && (!empty($request['registeredId']) || !empty($request['stationComment']))) {
+	$db->close();
+	kontrol_id_api_response(403, array('ok' => false, 'error' => 'Station identity requires administrator authorization.'));
+}
+if (!$legacy_token && (isset($request['registeredId']) || isset($request['stationComment']))) {
+	try {
+		$requested_metadata = kontrol_id_station_identity_fields($request['registeredId'] ?? '', $request['stationComment'] ?? '');
+		if ($requested_metadata !== $metadata) { throw new InvalidArgumentException('Enrollment metadata does not match authorization.'); }
+	} catch (InvalidArgumentException $error) {
+		$db->close();
+		kontrol_id_api_response(400, array('ok' => false, 'error' => $error->getMessage()));
+	}
+}
 
 $csr_pem = $request['csr'] ?? '';
 if (!is_string($csr_pem) || strlen($csr_pem) > 32768 || strpos($csr_pem, 'CERTIFICATE REQUEST') === false) {
@@ -107,6 +126,8 @@ if (!is_array($subject) || strcasecmp($subject['CN'] ?? '', $hostname) !== 0) {
 	kontrol_id_api_response(400, array('ok' => false, 'error' => 'CSR common name does not match hostname'));
 }
 
+kontrol_id_station_change_lock();
+config_read_file(true, false);
 $settings = kontrol_id_get_settings();
 $ca_lookup = lookup_ca($settings['ca_ref']);
 $ca = kontrol_id_extract_item($ca_lookup);
@@ -135,50 +156,24 @@ if (empty($client['crt'])) {
 }
 
 $cert_sha256 = strtoupper(openssl_x509_fingerprint($certificate, 'sha256'));
-$previous_ip = '';
-$stmt = $db->prepare('SELECT ip FROM endpoints WHERE cert_sha256=:fingerprint LIMIT 1');
-$stmt->bindValue(':fingerprint', $cert_sha256, SQLITE3_TEXT);
-$result = $stmt->execute();
-$previous = $result ? $result->fetchArray(SQLITE3_ASSOC) : false;
-if (is_array($previous)) {
-	$previous_ip = (string)($previous['ip'] ?? '');
+try {
+	if (!$db->exec('BEGIN IMMEDIATE')) { throw new RuntimeException('Station database is busy.'); }
+	kontrol_id_station_store($db, array_merge($metadata, array(
+		'cert_sha256' => $cert_sha256, 'ip' => $remote_ip, 'hostname' => $hostname, 'fqdn' => $fqdn
+	)), $previous_fingerprint);
+	$db->exec('COMMIT');
+	kontrol_id_station_save_metadata($db);
+} catch (DomainException $error) {
+	$db->exec('ROLLBACK');
+	$db->close();
+	kontrol_id_api_response(409, array('ok' => false, 'errorCode' =>
+		$error->getMessage() === 'Este ID já está em uso por outra estação.' ? 'registered_id_in_use' : 'station_enrollment_changed',
+		'error' => $error->getMessage()));
+} catch (Throwable $error) {
+	$db->exec('ROLLBACK');
+	$db->close();
+	kontrol_id_api_response(503, array('ok' => false, 'error' => 'Unable to store station enrollment.'));
 }
-if ($result instanceof SQLite3Result) {
-	$result->finalize();
-}
-
-$db->exec('BEGIN IMMEDIATE');
-/* An IP can be reassigned by DHCP. Keep the previous station enrolled but
- * unbound until its certificate is seen again at its new address. */
-$stmt = $db->prepare("UPDATE endpoints SET ip='' WHERE ip=:ip AND cert_sha256<>:fingerprint");
-$stmt->bindValue(':ip', $remote_ip, SQLITE3_TEXT);
-$stmt->bindValue(':fingerprint', $cert_sha256, SQLITE3_TEXT);
-$stmt->execute();
-$stmt = $db->prepare('INSERT INTO endpoints(cert_sha256,ip,hostname,fqdn,enrolled_at,last_seen,revoked) ' .
-	'VALUES(:fingerprint,:ip,:hostname,:fqdn,:now,0,0) ON CONFLICT(cert_sha256) DO UPDATE SET ' .
-	'ip=excluded.ip,hostname=excluded.hostname,fqdn=excluded.fqdn,' .
-	'enrolled_at=excluded.enrolled_at,revoked=0');
-$stmt->bindValue(':ip', $remote_ip, SQLITE3_TEXT);
-$stmt->bindValue(':hostname', $hostname, SQLITE3_TEXT);
-$stmt->bindValue(':fqdn', $fqdn, SQLITE3_TEXT);
-$stmt->bindValue(':fingerprint', $cert_sha256, SQLITE3_TEXT);
-$stmt->bindValue(':now', time(), SQLITE3_INTEGER);
-$stmt->execute();
-$stmt = $db->prepare('DELETE FROM identities WHERE ip=:ip');
-$stmt->bindValue(':ip', $remote_ip, SQLITE3_TEXT);
-$stmt->execute();
-$stmt = $db->prepare('DELETE FROM portal_sessions WHERE ip=:ip');
-$stmt->bindValue(':ip', $remote_ip, SQLITE3_TEXT);
-$stmt->execute();
-if ($previous_ip !== '' && $previous_ip !== $remote_ip) {
-	$stmt = $db->prepare('DELETE FROM identities WHERE ip=:ip');
-	$stmt->bindValue(':ip', $previous_ip, SQLITE3_TEXT);
-	$stmt->execute();
-	$stmt = $db->prepare('DELETE FROM portal_sessions WHERE ip=:ip');
-	$stmt->bindValue(':ip', $previous_ip, SQLITE3_TEXT);
-	$stmt->execute();
-}
-$db->exec('COMMIT');
 $db->close();
 
 if ($legacy_token) {
@@ -197,6 +192,8 @@ $issuer_thumbprint = strtoupper(openssl_x509_fingerprint($ca_pem, 'sha1'));
 
 kontrol_id_api_response(200, array(
 	'ok' => true,
+	'registeredId' => $metadata['registered_id'],
+	'stationComment' => $metadata['station_comment'],
 	'caPem' => $ca_pem,
 	'serverCertificatePem' => $certificate,
 	'serverCertificateSha256' => $cert_sha256,

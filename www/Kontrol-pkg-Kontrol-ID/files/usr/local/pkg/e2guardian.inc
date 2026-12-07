@@ -333,6 +333,9 @@ if (!defined('KONTROL_ID_SERVICE_SCRIPT')) {
 if (!defined('KONTROL_ID_PIDFILE')) {
     define('KONTROL_ID_PIDFILE', '/var/run/kontrol-id.pid');
 }
+if (!defined('KONTROL_ID_LANGUAGE_RESTART_FILE')) {
+    define('KONTROL_ID_LANGUAGE_RESTART_FILE', '/var/run/kontrol-id-language-restart');
+}
 if (!defined('KONTROL_ID_LOGDIR')) {
     define('KONTROL_ID_LOGDIR', '/var/log/kontrol-id');
 }
@@ -465,6 +468,53 @@ function e2g_block_template_path($template_id) {
     }
 
     return E2GUARDIAN_PKGDIR . '/' . $catalog[$template_id];
+}
+
+function e2g_block_runtime_template_path($language) {
+    // The engine owns template.html and replaces it during package upgrades.
+    // Keep the GUI-generated page in a separate, unowned runtime file.
+    return E2GUARDIAN_SHAREDIR . '/languages/' . $language . '/kontrol-id-block.html';
+}
+
+function e2g_render_block_portal_link($html, $settings, $language) {
+    $marker = '<!--KONTROL_ACCESS_PORTAL-->';
+    if (!str_contains($html, $marker)) {
+        return $html;
+    }
+    $button = '';
+    if (kontrol_id_access_enabled($settings)) {
+        try {
+            $url = kontrol_id_access_portal_url($settings);
+        } catch (Exception $e) {
+            // An incomplete restored portal must not prevent applying filtering policy.
+            return str_replace($marker, '', $html);
+        }
+        $parts = parse_url($url);
+        if (!empty($parts['host']) && strtolower($parts['scheme'] ?? '') === 'https' &&
+            !isset($parts['user']) && !isset($parts['pass']) && filter_var($url, FILTER_VALIDATE_URL)) {
+            $labels = array(
+                'ukenglish' => 'Sign in to the portal', 'ptbrazilian' => 'Entrar no portal',
+                'portuguese' => 'Entrar no portal', 'arspanish' => 'Acceder al portal',
+                'mxspanish' => 'Acceder al portal', 'spanish' => 'Acceder al portal',
+                'bulgarian' => 'Вход в портала', 'chinesebig5' => '登入入口網站',
+                'chinesegb2312' => '登录门户', 'czech' => 'Přihlásit se k portálu',
+                'danish' => 'Log ind på portalen', 'dutch' => 'Aanmelden bij het portaal',
+                'french' => 'Se connecter au portail', 'german' => 'Am Portal anmelden',
+                'hebrew' => 'כניסה לפורטל', 'hungarian' => 'Bejelentkezés a portálra',
+                'indonesian' => 'Masuk ke portal', 'italian' => 'Accedi al portale',
+                'japanese' => 'ポータルにログイン', 'lithuanian' => 'Prisijungti prie portalo',
+                'malay' => 'Log masuk ke portal', 'polish' => 'Zaloguj się do portalu',
+                'russian-1251' => 'Войти на портал', 'russian-koi8-r' => 'Войти на портал',
+                'slovak' => 'Prihlásiť sa do portálu', 'swedish' => 'Logga in på portalen',
+                'turkish' => 'Portala giriş yap'
+            );
+            // The engine expands hyphen-delimited tokens after loading this HTML.
+            $href = str_replace('-', '&#45;', htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'));
+            $button = '<a class="button" rel="noreferrer" href="' . $href . '">' .
+                ($labels[$language] ?? $labels['ukenglish']) . '</a>';
+        }
+    }
+    return str_replace($marker, $button, $html);
 }
 
 function e2g_detect_block_template($html) {
@@ -1123,6 +1173,8 @@ function e2guardian_plugin_gateway($pluginparams) {
 
 function e2g_generate_rules($type) {
     global $config;
+    require_once(__DIR__ . '/kontrol_id.inc');
+    $rules = kontrol_id_access_rules($type);
     $e2g_conf = $config['installedpackages']['e2guardian']['config'][0];
 
     // Do not install any firewall rules if Kontrol-ID is disabled
@@ -1336,6 +1388,14 @@ function e2g_generate_rules($type) {
              * XXX: Consider ACLs > Allowed Subnets
              */
             if ($e2g_conf['allow_interface'] == 'on') {
+                if (!empty($e2g_conf['kid_mobile_port']) && !empty($e2g_conf['kid_mobile_interface'])) {
+                    $mobile_if = convert_friendly_interface_to_real_interface_name($e2g_conf['kid_mobile_interface']);
+                    $mobile_ip = $e2g_conf['kid_mobile_ip'] ?? '';
+                    if (preg_match('/^[A-Za-z0-9_.]+$/D', (string)$mobile_if) && is_ipaddrv4($mobile_ip)) {
+                        $mobile_port = (int)$e2g_conf['kid_mobile_port'];
+                        $rules .= "pass in quick on {$mobile_if} inet proto tcp from ({$mobile_if}:network) to {$mobile_ip} port {$mobile_port} flags S/SA keep state\n";
+                    }
+                }
                 foreach ($proxy_ifaces as $iface) {
                     //TODO verify bandwidth under group settings too
                     if (preg_match("/(\d+)/", $e2g_conf['inpipe'], $d1)){
@@ -1819,6 +1879,13 @@ function sync_package_e2guardian($via_rpc = "no", $install_process = false) {
                 );
         }
 
+        // Restore the engine's browser defaults if this required pre-auth
+        // list is missing, while retaining any administrator customizations.
+        e2g_copy_sample_if_needed(
+                $e2guardian_dir . '/lists/browserregexplist.sample',
+                $e2guardian_dir . '/lists/browserregexplist'
+        );
+
         $load_samples = 0;
 
     #ssl men-in-the-middle feature
@@ -2021,6 +2088,16 @@ function sync_package_e2guardian($via_rpc = "no", $install_process = false) {
                 $sample_path = $e2guardian_dir . '/' . $story_file . '.sample';
                 $target_path = $e2guardian_dir . '/' . $story_file;
                 $default_template = E2GUARDIAN_PKGDIR . '/' . $story_file . '.default';
+                if ($story_file === 'preauth.story' && file_exists($default_template)) {
+                        // The standalone engine starts each request with Auto
+                        // MITM off. Use the port's browser-aware initialization.
+                        e2g_copy_sample_if_needed(
+                                $default_template,
+                                $target_path,
+                                array('compare_hash' => true, 'log_prefix' => '[Kontrol-ID story]')
+                        );
+                        continue;
+                }
                 if (!file_exists($target_path)) {
                         if (file_exists($sample_path)) {
                                 e2g_copy_sample_if_needed(
@@ -2506,6 +2583,7 @@ function sync_package_e2guardian($via_rpc = "no", $install_process = false) {
         $e2guardian_groups['infectionbypass'] = ($e2guardian_groups['infectionbypass'] ? $e2guardian_groups['infectionbypass'] : "0");
         $e2guardian_groups['maxuploadsize'] = (is_numeric($e2guardian_groups['maxuploadsize']) ? $e2guardian_groups['maxuploadsize'] : "-1");
         $groupreportinglevel = "reportinglevel = " . ($e2guardian_groups['reportinglevel'] == 'global' ? $reportlevel : $e2guardian_groups['reportinglevel']);
+        $htmltemplate = "";
         switch (($e2guardian_groups['reportinglevel'] == 'global' ? $reportlevel : $e2guardian_groups['reportinglevel'])) {
             case "1":
             case "2":
@@ -2531,7 +2609,7 @@ $groupreportinglevel = "reportinglevel = 0";
 break;
             case "3":
                 $groupaccessdeniedaddress = "";
-                $htmltemplate = "htmltemplate='template.html'";
+                $htmltemplate = "htmltemplate='kontrol-id-block.html'";
                 break;
             default:
                 $groupaccessdeniedaddress = "";
@@ -2895,7 +2973,9 @@ EOF;
 
     //Create report template
     if (is_dir(E2GUARDIAN_SHAREDIR . "/languages/{$reportlanguage}")) {
-        file_put_contents(E2GUARDIAN_SHAREDIR . "/languages/{$reportlanguage}/template.html", e2_text_area_decode($e2guardian_log['report_file']), LOCK_EX);
+        $runtime_html = e2g_render_block_portal_link(e2_text_area_decode($e2guardian_log['report_file']),
+            kontrol_id_get_settings(), $reportlanguage);
+        file_put_contents(e2g_block_runtime_template_path($reportlanguage), $runtime_html, LOCK_EX);
     }
     //check blacklist download files
     file_put_contents("/root/e2guardian_custom.script", base64_decode($e2guardian_blacklist['custom_script']), LOCK_EX);
@@ -2940,6 +3020,13 @@ EOF;
                 $checkip_list[] = $real_ifaces[$i][0];
             }
         }
+    }
+    if (!empty($e2guardian['kid_mobile_port']) && !empty($e2guardian['kid_mobile_ip'])) {
+        if ($filterip === '') { throw new Exception('Select an IPv4 interface for the desktop proxy.'); }
+        $filterports = str_repeat("filterports = " . (int)$filterport . "\n", substr_count($filterip, "\n"));
+        $filterports .= "filterports = " . (int)$e2guardian['kid_mobile_port'];
+        $filterip .= "filterip = " . $e2guardian['kid_mobile_ip'] . "\n";
+        $mapportstoips = "mapportstoips = on";
     }
     $filterip = ($filterip == "" ? "filterip = " : $filterip);
     $checkip = "checkip = " . implode(":", $checkip_list);
@@ -3071,6 +3158,14 @@ EOF;
         mwexec("chown -R $daemonuser:$daemongroup " . E2GUARDIAN_ETCDIR);
     mwexec("chown -R $daemonuser:$daemongroup " . escapeshellarg(KONTROL_ID_LOGDIR));
 
+    // The language catalog is loaded at daemon startup, not by USR1.
+    // Preserve this pending change across separate Save and Apply requests.
+    $previous_engine_config = @file_get_contents($e2guardian_dir . '/e2guardian.conf');
+    if (KONTROL_ID_POLICY_MODE && is_string($previous_engine_config) &&
+        preg_match('~^\h*language\h*=\h*[\'\"]([a-z0-9_-]+)[\'\"]~m', $previous_engine_config, $previous_language) &&
+        $previous_language[1] !== $reportlanguage) {
+        file_put_contents(KONTROL_ID_LANGUAGE_RESTART_FILE, $reportlanguage . "\n", LOCK_EX);
+    }
     //create config files
     file_put_contents($e2guardian_dir . "/e2guardian.conf", $dg, LOCK_EX);
 
@@ -3756,6 +3851,10 @@ function e2guardian_start($via_rpc = "no", $install_process = false, $force_star
             }
             $running = e2guardian_processes_running();
             $apply_action = (string)($e2g_cfg['applyaction'] ?? '-r');
+            if ($running && $apply_action === '-r' && is_file(KONTROL_ID_LANGUAGE_RESTART_FILE)) {
+                e2g_log_info('[Kontrol-ID] Report language changed; restarting to load the selected message catalog.');
+                $apply_action = 'rc.d';
+            }
             if (!$running) {
                 e2g_log_info('[Kontrol-ID] Starting the native service while applying configuration.');
                 $status = mwexec(escapeshellarg(KONTROL_ID_SERVICE_SCRIPT) . ' start');
@@ -3778,9 +3877,14 @@ function e2guardian_start($via_rpc = "no", $install_process = false, $force_star
                 $savemsg = gettext('Kontrol-ID could not be started. Review the engine log and generated configuration.');
                 return false;
             }
+            @unlink(KONTROL_ID_LANGUAGE_RESTART_FILE);
         } else {
             mwexec(escapeshellarg(KONTROL_ID_SERVICE_SCRIPT) . ' stop');
             mwexec('/usr/sbin/sysrc kontrol_id_enable=NO');
+        }
+        $device_settings = kontrol_id_get_settings();
+        if (!empty($device_settings['iot_devices'])) {
+            kontrol_id_iot_write(kontrol_id_iot_active($device_settings));
         }
         if (function_exists('filter_configure')) {
             filter_configure();
@@ -4017,7 +4121,10 @@ function e2guardian_validate_input($post, &$input_errors) {
     if ($post['report_language'] != "") {
         $e2glog = $config['installedpackages']['e2guardianlog']['config'][0];
         if ($_POST['report_file'] == "" || $post['report_language'] != $e2glog['report_language']) {
-            $rf = E2GUARDIAN_SHAREDIR . "/languages/{$post['report_language']}/template.html";
+            $rf = e2g_block_runtime_template_path($post['report_language']);
+            if (!is_file($rf)) {
+                $rf = E2GUARDIAN_SHAREDIR . "/languages/{$post['report_language']}/template.html";
+            }
             if (file_exists($rf) && ! file_exists("{$rf}.sample")) {
                 copy ($rf, "{$rf}.sample");
             }
@@ -4273,6 +4380,7 @@ function e2guardian_export_sections($include_identity = true) {
     if ($include_identity) {
         $sections[] = 'kontrolid';
         $sections[] = 'kontrolidsync';
+        $sections[] = 'kontrolidstations';
     }
     return $sections;
 }
@@ -4384,6 +4492,9 @@ function e2guardian_export_settings_xml() {
         $section_node->setAttribute('name', $section_name);
 
         $payload = $config['installedpackages'][$section_name] ?? array();
+        // The native XML parser represents empty package nodes as ''. Keep
+        // their checksum consistent with the empty section parsed on import.
+        if ($payload === '' || $payload === null) { $payload = array(); }
         /* WPAD ownership markers describe files and service records on this
          * appliance. Export the policy and PAC, but never transfer claims over
          * another node's local DHCP/DNS objects or filesystem. */
@@ -4515,7 +4626,8 @@ function e2guardian_import_settings_xml($xml_contents, &$input_errors = array())
         $found_sections[] = $section_name;
     }
 
-    $missing_sections = array_diff($expected_sections, array_unique($found_sections));
+    // Station metadata did not exist in older schema-1 Kontrol-ID exports.
+    $missing_sections = array_diff($expected_sections, array_unique($found_sections), array('kontrolidstations'));
     if (!empty($missing_sections)) {
         $input_errors[] = sprintf(gettext('Import file is incomplete. Missing sections: %s.'), implode(', ', $missing_sections));
     }
@@ -4533,11 +4645,19 @@ function e2guardian_import_settings_xml($xml_contents, &$input_errors = array())
         $input_errors[] = gettext('File checksum mismatch. The import file is invalid or corrupted.');
     }
 
+    if (isset($pending_sections['kontrolidstations'])) {
+        try {
+            require_once(__DIR__ . '/kontrol_id_station_identity.inc');
+            $station_records = $pending_sections['kontrolidstations']['config'] ?? array();
+            kontrol_id_station_validate_records($station_records);
+        } catch (Throwable $error) { $input_errors[] = $error->getMessage(); }
+    }
     if (!empty($input_errors)) {
         return false;
     }
 
     foreach ($expected_sections as $section_name) {
+        if ($section_name === 'kontrolidstations' && !isset($pending_sections[$section_name])) { continue; }
         $config['installedpackages'][$section_name] = $pending_sections[$section_name] ?? array();
     }
 

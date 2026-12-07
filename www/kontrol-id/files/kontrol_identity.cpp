@@ -13,6 +13,8 @@
 #include "../NaughtyFilter.hpp"
 #include "../OptionContainer.hpp"
 #include "../StoryBoard.hpp"
+#include "kontrol_identity_scope.hpp"
+#include "kontrol_portal.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +74,15 @@ struct range_entry {
 };
 
 struct map_snapshot {
+    struct device {
+        std::string local_ip;
+        std::string name;
+        std::string group;
+    };
+    std::unordered_map<std::string, device> devices;
+    kontrol_identity_scope::policy identity_scope;
+    kontrol_identity_scope::policy network_scope;
+    bool network_enabled = false;
     std::unordered_map<uint32_t, int> exact;
     std::vector<network_entry> networks;
     std::vector<range_entry> ranges;
@@ -304,6 +315,11 @@ private:
     std::string helper_config;
     std::string ipgroups_path;
     std::string usergroups_path;
+    std::string required_sources_path;
+    std::string network_sources_path;
+    std::string devices_path;
+    int mobile_port = 0;
+    bool scope_error_logged = false;
     std::string unknown_user;
     std::string unknown_action;
     std::string portal_url;
@@ -462,8 +478,35 @@ void kontrol_identity_instance::refresh_maps(bool force)
         return;
 
     std::shared_ptr<map_snapshot> next(new map_snapshot());
+    next->network_enabled = !network_sources_path.empty();
+    if (next->network_enabled) {
+        std::ifstream network_input(network_sources_path.c_str());
+        if (!network_input || !next->network_scope.load(network_input))
+            syslog(LOG_ERR, "Kontrol-ID portal: missing source scope; network identification remains required");
+    }
+    if (!required_sources_path.empty()) {
+        std::ifstream input(required_sources_path.c_str());
+        if (!input || !next->identity_scope.load(input)) {
+            if (!scope_error_logged)
+                syslog(LOG_ERR, "Kontrol-ID identity: invalid or missing source scope; identification remains required on all networks");
+            scope_error_logged = true;
+        } else {
+            scope_error_logged = false;
+        }
+    }
     read_ip_map(ipgroups_path, *next);
     read_user_map(usergroups_path, *next);
+    std::ifstream devices(devices_path.c_str());
+    std::string line;
+    while (std::getline(devices, line)) {
+        std::istringstream row(line);
+        std::string peer;
+        map_snapshot::device device;
+        if (std::getline(row, peer, '\t') && std::getline(row, device.local_ip, '\t') &&
+            std::getline(row, device.name, '\t') && std::getline(row, device.group) &&
+            !device.name.empty() && !device.group.empty())
+            next->devices.emplace(peer, device);
+    }
     read_user_policy(
         "/usr/local/etc/e2guardian/lists/authplugins/exceptionuserlist",
         next->exception_users);
@@ -495,6 +538,12 @@ int kontrol_identity_instance::init(void *args)
     usergroups_path = cv["usergroups"].toCharArray();
     if (usergroups_path.empty())
         usergroups_path = "/usr/local/etc/e2guardian/lists/authplugins/filtergroupslist";
+    required_sources_path = trim_copy(cv["required_sources"].toCharArray());
+    network_sources_path = trim_copy(cv["network_required_sources"].toCharArray());
+    mobile_port = cv["mobile_port"].toInteger();
+    devices_path = trim_copy(cv["devices_file"].toCharArray());
+    if (devices_path.empty())
+        devices_path = "/var/etc/kontrol-id/iot-devices.tsv";
     unknown_user = cv["unknown_user"].toCharArray();
     if (unknown_user.empty())
         unknown_user = "unknown";
@@ -549,12 +598,48 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
     auth_rec &authrec)
 {
     (void)proxycon;
-    current_client_ip = trim_copy(header.getClientIP());
-    uint32_t parsed = 0;
-    if (!parse_ipv4(current_client_ip, parsed))
+    const bool mobile = mobile_port != 0 && peercon.getPort() == mobile_port;
+    current_client_ip = mobile ? trim_copy(peercon.getPeerIP()) : trim_copy(header.getClientIP());
+    kontrol_identity_scope::address parsed;
+    if (!kontrol_identity_scope::parse_address(current_client_ip, parsed))
         current_client_ip = trim_copy(peercon.getPeerIP());
-    if (!parse_ipv4(current_client_ip, parsed))
+    if (!kontrol_identity_scope::parse_address(current_client_ip, parsed))
         return E2AUTH_NOMATCH;
+
+    refresh_maps(false);
+    const std::shared_ptr<const map_snapshot> snapshot = std::atomic_load(&maps);
+    if (!mobile && snapshot && !snapshot->devices.empty()) {
+        const std::string peer = peercon.getPeerIP();
+        const auto device = snapshot->devices.find(peer);
+        if (device != snapshot->devices.end() && !(snapshot->network_enabled &&
+            snapshot->network_scope.requires_identity(peer))) {
+            // Wildcard listeners require the accepted socket's local address.
+            // Match the proxy address on the selected subnet. Forwarded headers
+            // are never evidence of a registered device.
+            sockaddr_in local{};
+            socklen_t length = sizeof(local);
+            char address[INET_ADDRSTRLEN];
+            current_client_ip = peer;
+            if (getsockname(peercon.getFD(), reinterpret_cast<sockaddr *>(&local), &length) == 0 &&
+                local.sin_family == AF_INET && inet_ntop(AF_INET, &local.sin_addr, address, sizeof(address)) &&
+                device->second.local_ip == address) {
+                username = device->second.name;
+                authrec.user_name = username;
+                authrec.user_source = "iot-device";
+                authrec.group_source = device->second.group;
+                authrec.is_authed = true;
+                is_real_user = true;
+                return E2AUTH_OK_NOPERSIST;
+            }
+        }
+        if (snapshot->devices.count(current_client_ip))
+            current_client_ip = peer;
+    }
+    const bool identity_required = !snapshot ||
+        snapshot->identity_scope.requires_identity(current_client_ip);
+    const bool network_required = snapshot && snapshot->network_enabled &&
+        snapshot->network_scope.requires_identity(current_client_ip);
+    const std::string action = (mobile || network_required) ? "portal" : unknown_action;
 
     username = unknown_user;
     std::string source = "helper-unavailable";
@@ -574,11 +659,15 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
         }
         std::unique_lock<std::mutex> guard(selected->lock, std::adopt_lock);
         std::string response;
-        if (exchange(*selected, current_client_ip, response) &&
+        const std::string query = mobile ? "PORTAL " + current_client_ip : current_client_ip;
+        if (exchange(*selected, query, response) &&
             response.compare(0, 2, "OK") == 0) {
             const std::string resolved = response_field(response, "user");
             const std::string tag = response_field(response, "tag");
-            if (!resolved.empty())
+            // Mobile access requires a live interactive session, including when
+            // a workstation identity is already cached for this source.
+            if (!resolved.empty() && (!mobile || (tag.compare(0, 7, "portal-") == 0 &&
+                    (!network_required || tag.find("portal-kontrol-access:") == 0))))
                 username = resolved;
             if (!tag.empty())
                 source = tag;
@@ -596,17 +685,20 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
     authrec.user_source = source;
     authrec.is_authed = lower_copy(username) != lower_copy(unknown_user);
     is_real_user = true;
-    if (!authrec.is_authed && unknown_action == "portal") {
-        const std::string requested = header.getUrl().toCharArray();
-        if (requested.compare(0, portal_url.size(), portal_url) != 0) {
-            username = portal_url;
-            username += portal_url.find('?') == std::string::npos ? "?url=" : "&url=";
-            username += header.URLEncode().toCharArray();
-            return E2AUTH_REDIRECT;
-        }
+    const std::string requested = header.getLogUrl(true, peercon.isSsl()).toCharArray();
+    if (action == "portal" && kontrol_portal::is_request(requested,
+            portal_url, header.requestType() == "CONNECT")) {
+        authrec.user_source = "identity-portal";
         return E2AUTH_OK_NOPERSIST;
     }
-    return E2AUTH_OK;
+    if (!authrec.is_authed && (mobile || identity_required || network_required) && action == "portal") {
+        username = portal_url;
+        if (mobile) username += "?mobile=1";
+        username += username.find('?') == std::string::npos ? "?url=" : "&url=";
+        username += kontrol_portal::encode(requested);
+        return (mobile || network_required) ? E2AUTH_CAPTIVE_PORTAL : E2AUTH_REDIRECT;
+    }
+    return mobile ? E2AUTH_OK_NOPERSIST : E2AUTH_OK;
 }
 
 int kontrol_identity_instance::determineGroup(std::string &user,
@@ -619,6 +711,7 @@ int kontrol_identity_instance::determineGroup(std::string &user,
         return E2AUTH_NOMATCH;
 
     int group = -1;
+    int device_group = -1;
     std::string source;
     const std::string normalized_user = lower_copy(normalise_auth_username(user));
     if (!normalized_user.empty() && normalized_user != lower_copy(unknown_user)) {
@@ -627,14 +720,19 @@ int kontrol_identity_instance::determineGroup(std::string &user,
             check.isBlocked = true;
             check.isItNaughty = true;
             check.blocktype = 0;
-            check.whatIsNaughty = "Access denied by the Kontrol-ID user policy.";
-            check.whatIsNaughtyLog = "User denied by Kontrol-ID banned user list";
-            check.whatIsNaughtyCategories = "User policy";
-            check.whatIsNaughtyDisplayCategories = "User policy";
+            check.message_no = check.log_message_no = 9102;
+            check.whatIsNaughty = o.language_list.getTranslation(9102);
+            check.whatIsNaughtyLog = check.whatIsNaughty;
+            check.whatIsNaughtyCategories = o.language_list.getTranslation(9103);
+            check.whatIsNaughtyDisplayCategories = check.whatIsNaughtyCategories;
             group = get_default(!check.request_header->isProxyRequest) - 1;
             if (group < 0)
                 group = 0;
             source = "banned-user";
+        } else if (check.authrec && check.authrec->user_source == "iot-device") {
+            device_group = check.authrec->filter_group;
+            if (device_group < 0)
+                return -1;
         } else if (snapshot->exception_users.find(normalized_user) !=
             snapshot->exception_users.end()) {
             check.isexception = true;
@@ -648,7 +746,7 @@ int kontrol_identity_instance::determineGroup(std::string &user,
         }
     }
     if (!normalized_user.empty() && normalized_user != lower_copy(unknown_user)) {
-        if (group < 0) {
+        if (group < 0 && device_group < 0) {
             const std::unordered_map<std::string, int>::const_iterator found =
                 snapshot->users.find(normalized_user);
             if (found != snapshot->users.end()) {
@@ -702,6 +800,10 @@ int kontrol_identity_instance::determineGroup(std::string &user,
         return E2AUTH_NOGROUP;
     }
 
+    if (device_group >= 0) {
+        group = device_group;
+        source = "iot-device";
+    }
     if (group < 0) {
         const int configured_default = get_default(!check.request_header->isProxyRequest);
         if (configured_default > 0) {
@@ -715,14 +817,30 @@ int kontrol_identity_instance::determineGroup(std::string &user,
     filter_group = group;
     check.filtergroup = group;
     check.user = user;
-    if (normalized_user == lower_copy(unknown_user) && unknown_action == "deny") {
+    // The login endpoint must remain reachable through an explicit proxy.
+    // The exact portal origin/path was checked in identify(); this does not
+    // exempt other Internet destinations or override banned users/IPs.
+    if (check.authrec != NULL && check.authrec->user_source == "identity-portal" &&
+        !check.isBlocked && !check.isItNaughty) {
+        check.isexception = true;
+        check.isException = true;
+        check.nomitm = true;
+        check.automitm = false;
+        source = "identity-portal";
+    }
+    if (normalized_user == lower_copy(unknown_user) && unknown_action == "deny" &&
+        !(snapshot->network_enabled && snapshot->network_scope.requires_identity(current_client_ip)) &&
+        snapshot->identity_scope.requires_identity(current_client_ip)) {
         check.isBlocked = true;
         check.isItNaughty = true;
         check.blocktype = 0;
-        check.whatIsNaughty = "Access denied because this endpoint could not be identified.";
-        check.whatIsNaughtyLog = "Unidentified endpoint denied by Kontrol-ID policy";
-        check.whatIsNaughtyCategories = "Authentication required";
-        check.whatIsNaughtyDisplayCategories = "Authentication required";
+        // Use the native catalog selected by Reports & Logs, just as the
+        // engine does for its other block reasons. Identification is not auth.
+        check.message_no = check.log_message_no = 9100;
+        check.whatIsNaughty = o.language_list.getTranslation(9100);
+        check.whatIsNaughtyLog = check.whatIsNaughty;
+        check.whatIsNaughtyCategories = o.language_list.getTranslation(9101);
+        check.whatIsNaughtyDisplayCategories = check.whatIsNaughtyCategories;
     }
     if (check.authrec != NULL) {
         check.authrec->filter_group = group;

@@ -1,0 +1,27 @@
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -3150,6 +3150,15 @@
+ #ifdef E2DEBUG
+                 std::cerr << "Auth plugin told us to redirect client to \"" << clientuser << "\"; not querying remaining plugins" << std::endl;
+ #endif
++                // REDIRECT uses the username argument to transport its URL.
++                // Keep that transport value separate from the verified identity:
++                // a failed client TLS handshake is logged before a second auth.
++                const std::string redirect_url = clientuser;
++                if (auth_plugin->getPluginName().compare("kontrol-identity") == 0) {
++                    clientuser = SBauth.user_name;
++                    if (clientuser.empty())
++                        clientuser = "-";
++                }
+                 if (isconnect_like)      // it is connect or trans https so cannot send redirect
+                 {
+                     dobreak = true;
+@@ -3160,7 +3169,7 @@
+                 } else {
+                     // ident plugin told us to redirect to a login page
+                     String writestring("HTTP/1.1 302 Redirect\r\nLocation: ");
+-                    writestring += clientuser;
++                    writestring += redirect_url;
+                     writestring += "\r\n\r\n";
+                     peerconn.writeString(writestring.toCharArray());   // no action on failure
+                     dobreak = true;

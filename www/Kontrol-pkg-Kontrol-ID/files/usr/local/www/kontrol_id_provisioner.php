@@ -41,7 +41,29 @@ if (!kontrol_id_certificate_matches_ca($webcert, $ca) ||
 }
 
 $source = '/usr/local/www/kontrol-id/Kontrol-ID-Provisioner.exe';
-if (!is_file($source) || filesize($source) < 4096) {
+if (($_GET['platform'] ?? 'windows') === 'linux') {
+	$linux_source = '/usr/local/pkg/kontrol-id-ca-linux.py.template';
+	if (!is_readable($linux_source)) {
+		kontrol_id_provisioner_fail('The Linux CA Provisioner is unavailable.');
+	}
+	$linux_script = strtr(file_get_contents($linux_source), array(
+		'@@CA_PEM_B64@@' => base64_encode($ca_pem),
+		'@@CA_SHA256@@' => strtoupper(openssl_x509_fingerprint($ca_pem, 'sha256')),
+		'@@PORTAL_URL_B64@@' => base64_encode(kontrol_id_portal_url())
+	));
+	header('Content-Type: text/x-python; charset=utf-8');
+	header('Content-Disposition: attachment; filename="Kontrol-ID-CA-Linux.py"');
+	header('Content-Length: ' . strlen($linux_script));
+	header('Cache-Control: no-store, no-cache, must-revalidate');
+	header('X-Content-Type-Options: nosniff');
+	echo $linux_script;
+	exit;
+}
+if (($_GET['platform'] ?? 'windows') !== 'windows') {
+	kontrol_id_provisioner_fail('Unsupported Provisioner platform.');
+}
+$executable = @file_get_contents($source);
+if ($executable === false || strlen($executable) < 4096) {
 	kontrol_id_provisioner_fail('The Kontrol-ID Provisioner executable is unavailable.');
 }
 
@@ -53,13 +75,20 @@ if (strlen($payload) > 65536) {
 }
 $trailer = $payload . hash('sha256', $payload, true) . pack('N', strlen($payload)) . 'KIDCFG01';
 
+$digest = hash('sha256', $executable);
+$build_id = substr($digest, 0, 8);
+$release = @file_get_contents($source . '.version');
+if ($release !== false && preg_match('/\A(\d+(?:\.\d+){3}) ([a-f0-9]{64})\n?\z/', $release, $match) &&
+    $match[2] === $digest) {
+	$build_id = $match[1];
+}
 header('Content-Type: application/vnd.microsoft.portable-executable');
-header('Content-Disposition: attachment; filename="Kontrol-ID-Provisioner.exe"');
-header('Content-Length: ' . (filesize($source) + strlen($trailer)));
+header('Content-Disposition: attachment; filename="Kontrol-ID-Provisioner-' . $build_id . '.exe"');
+header('Content-Length: ' . (strlen($executable) + strlen($trailer)));
 header('Cache-Control: no-store, no-cache, must-revalidate');
 header('Pragma: no-cache');
 header('X-Content-Type-Options: nosniff');
-readfile($source);
+echo $executable;
 echo $trailer;
 exit;
 

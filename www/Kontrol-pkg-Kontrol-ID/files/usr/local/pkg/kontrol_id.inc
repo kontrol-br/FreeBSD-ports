@@ -6,6 +6,11 @@ require_once('util.inc');
 require_once('auth.inc');
 require_once('certs.inc');
 require_once('xmlrpc_client.inc');
+require_once(__DIR__ . '/kontrol_id_station_identity.inc');
+require_once(__DIR__ . '/kontrol_id_access.inc');
+require_once(__DIR__ . '/kontrol_id_mobile.inc');
+require_once(__DIR__ . '/kontrol_id_directory.inc');
+require_once(__DIR__ . '/kontrol_id_iot.inc');
 
 define('KONTROL_ID_CONF', '/usr/local/etc/kontrol-identity.conf');
 define('KONTROL_ID_DB_DIR', '/var/db/kontrol-identity');
@@ -25,6 +30,7 @@ define('KONTROL_ID_ENGINE_NTLM_AUTH_CONF', '/usr/local/etc/e2guardian/authplugin
 define('KONTROL_ID_ENGINE_BASIC_AUTH_CONF', '/usr/local/etc/e2guardian/authplugins/kontrol-basic.conf');
 define('KONTROL_ID_ENGINE_IDENTITY_CONF', '/usr/local/etc/e2guardian/authplugins/kontrol-identity.conf');
 define('KONTROL_ID_ENGINE_IP_AUTH_CONF', '/usr/local/etc/e2guardian/authplugins/ip.conf');
+define('KONTROL_ID_IDENTITY_SCOPE_FILE', '/usr/local/etc/e2guardian/lists/authplugins/identity-required-sources');
 define('KONTROL_ID_LOGIN_TEMPLATE_DIR', '/usr/local/pkg');
 define('KONTROL_ID_ENGINE_PID', '/var/run/kontrol-id.pid');
 define('KONTROL_ID_WINBIND_MARKER', KONTROL_ID_DOMAIN_DIR . '/winbind.enabled');
@@ -62,6 +68,10 @@ function kontrol_id_defaults() {
 		'engine_workers' => '256',
 		'applyaction' => '-r',
 		'http_proxy_port' => '3128',
+		'mobile_listener' => 'off',
+		'mobile_pac' => '',
+		'mobile_interface' => 'lan',
+		'mobile_port' => '3130',
 		'https_intercept_port' => '3129',
 		'engine_integration' => 'on',
 		'traffic_mode' => 'http_only',
@@ -80,8 +90,19 @@ function kontrol_id_defaults() {
 		'negative_ttl' => '30',
 		'stale_ttl' => '900',
 		'portal_ttl' => '28800',
+		'access_enable' => '',
+		'access_interfaces' => 'lan',
+		'access_scope_mode' => 'custom',
+		'access_sources' => '',
+		'access_auto_identity' => 'on',
+		'access_http_port' => '8089',
+		'access_manage_dhcp' => '',
+		'access_dhcp_ownership' => '',
 		'unknown_user' => 'unknown',
 		'unknown_action' => 'portal',
+		'identity_scope' => 'all',
+		'identity_scope_interfaces' => '',
+		'identity_scope_sources' => '',
 		'portal_url' => '',
 		'manage_portal_certificate' => 'on',
 		'portal_cert_ref' => '',
@@ -90,12 +111,14 @@ function kontrol_id_defaults() {
 		'admin_contact' => '<p><strong>Identificação necessária.</strong></p>' .
 			'<p>Esta estação ainda não possui uma identidade válida. Use uma credencial autorizada para liberar temporariamente o acesso à Internet.</p>' .
 			'<p>Se você ainda não possui uma credencial, entre em contato com o administrador da rede.</p>',
+		'portal_auth_mode' => 'single', // Resolve legacy records from their selected authentication server.
 		'auth_server' => 'Local Database',
 		'local_group' => defined('KONTROL_ID_GROUP') ? KONTROL_ID_GROUP : 'kontrol-internet-users',
 		'ad_groups' => 'Domain Users',
 		'ad_policy_enable' => '',
 		'ad_policy_cache_ttl' => '300',
 		'ad_policy_mappings' => '',
+		'iot_devices' => '',
 		'verify_peer' => 'on',
 		'verify_host' => 'on',
 		'debug' => '',
@@ -294,15 +317,30 @@ function kontrol_id_wpad_nginx_locations($settings, $indent = "\t\t") {
 }
 
 function kontrol_id_plugin_nginx($params) {
+	return kontrol_id_wpad_plugin_nginx($params) .
+		(function_exists('kontrol_id_access_nginx') ? kontrol_id_access_nginx($params) : '');
+}
+
+function kontrol_id_wpad_plugin_nginx($params) {
 	$settings = kontrol_id_get_settings();
-	if (($settings['wpad_enable'] ?? '') !== 'on') {
+	$standard = ($settings['wpad_enable'] ?? '') === 'on';
+	// A removed/renumbered interface must not take down the WebGUI.
+	try { $mobile = kontrol_id_mobile_endpoint($settings); }
+	catch (Throwable $e) { $mobile = null; }
+	if (!$standard && !$mobile) {
 		return '';
 	}
 	$section = is_array($params) ? ($params['section'] ?? '') : '';
+	$locations = ($standard ? kontrol_id_wpad_nginx_locations($settings) : '') . kontrol_id_mobile_nginx($mobile);
 	if ($section === 'location') {
-		return kontrol_id_wpad_nginx_locations($settings);
+		return $locations;
 	}
-	if ($section !== 'server' || config_get_path('system/webgui/protocol', 'http') !== 'https') {
+	$webgui_protocol = config_get_path('system/webgui/protocol', 'http');
+	$webgui_port = (int)config_get_path('system/webgui/port');
+	if ($webgui_port < 1) {
+		$webgui_port = ($webgui_protocol === 'https') ? 443 : 80;
+	}
+	if ($section !== 'server' || ($webgui_protocol === 'http' && $webgui_port === 80)) {
 		return '';
 	}
 	$names = array('wpad');
@@ -313,17 +351,18 @@ function kontrol_id_plugin_nginx($params) {
 	foreach (kontrol_id_wpad_selected_interfaces($settings, false) as $entry) {
 		$names[] = $entry['ip'];
 	}
+	if ($mobile) { $names[] = $mobile['ip']; }
 	$names = implode(' ', array_unique($names));
-	$webgui_port = (int)config_get_path('system/webgui/port', 443);
-	$redirect_port = ($webgui_port > 0 && $webgui_port !== 443) ? ':' . $webgui_port : '';
+	$default_port = ($webgui_protocol === 'https') ? 443 : 80;
+	$redirect_port = ($webgui_port !== $default_port) ? ':' . $webgui_port : '';
 	return "\tserver {\n" .
 		"\t\tlisten 80;\n" .
 		"\t\tlisten [::]:80;\n" .
 		"\t\tserver_name {$names};\n" .
 		"\t\troot \"/usr/local/www/\";\n" .
 		"\t\taccess_log off;\n" .
-		kontrol_id_wpad_nginx_locations($settings) .
-		"\t\tlocation / { return 301 https://\$http_host{$redirect_port}\$request_uri; }\n" .
+		$locations .
+		"\t\tlocation / { return 301 {$webgui_protocol}://\$host{$redirect_port}\$request_uri; }\n" .
 		"\t}\n";
 }
 
@@ -333,7 +372,7 @@ function kontrol_id_wpad_capture_path($path) {
 	}
 	if (is_file($path)) {
 		return array('type' => 'file', 'content' => file_get_contents($path),
-			'mode' => fileperms($path) & 0777);
+			'mode' => fileperms($path) & 0777, 'uid' => fileowner($path), 'gid' => filegroup($path));
 	}
 	return array('type' => 'missing');
 }
@@ -346,7 +385,49 @@ function kontrol_id_wpad_restore_path($path, $snapshot) {
 		@symlink($snapshot['target'], $path);
 	} elseif (($snapshot['type'] ?? '') === 'file') {
 		kontrol_id_atomic_write($path, (string)$snapshot['content'], (int)$snapshot['mode']);
+		if (isset($snapshot['uid'], $snapshot['gid'])) {
+			chown($path, $snapshot['uid']);
+			chgrp($path, $snapshot['gid']);
+		}
 	}
+}
+
+function kontrol_id_wpad_recover_settings(array $settings, $backup_directory = '/conf/backup') {
+	/* Older General saves discarded fields owned by the WPAD tab. Recover
+	 * only when a trusted config backup proves ownership of these exact bytes
+	 * and both compatibility links still have the package-generated targets. */
+	if (($settings['wpad_file_owned'] ?? '') === 'on' ||
+		!is_file(KONTROL_ID_WPAD_FILE) || is_link(KONTROL_ID_WPAD_FILE) ||
+		fileowner(KONTROL_ID_WPAD_FILE) !== 0 || filesize(KONTROL_ID_WPAD_FILE) > 131072) {
+		return $settings;
+	}
+	foreach (array(KONTROL_ID_WPAD_PROXY_LINK, KONTROL_ID_WPAD_LEGACY_LINK) as $link) {
+		if (!is_link($link) || readlink($link) !== basename(KONTROL_ID_WPAD_FILE)) {
+			return $settings;
+		}
+	}
+	$content = file_get_contents(KONTROL_ID_WPAD_FILE);
+	$backups = glob($backup_directory . '/config-*.xml') ?: array();
+	rsort($backups, SORT_NATURAL);
+	foreach (array_slice($backups, 0, 100) as $backup) {
+		if (filesize($backup) > 8388608) {
+			continue;
+		}
+		$xml = @simplexml_load_file($backup, 'SimpleXMLElement', LIBXML_NONET);
+		$previous = $xml->installedpackages->kontrolid->config[0] ?? null;
+		if ($previous === null || (string)$previous->wpad_file_owned !== 'on' ||
+			(string)$previous->wpad_enable !== 'on' ||
+			base64_decode((string)$previous->wpad_pac, true) !== $content) {
+			continue;
+		}
+		foreach ($previous->children() as $name => $value) {
+			if (strpos($name, 'wpad_') === 0) {
+				$settings[$name] = (string)$value;
+			}
+		}
+		break;
+	}
+	return $settings;
 }
 
 function kontrol_id_wpad_apply_files(&$settings) {
@@ -645,6 +726,12 @@ function kontrol_id_wpad_reload_services($dhcp_changed, $dns_changed) {
 function kontrol_id_wpad_apply_settings($settings, $sync = true, $restart_webgui = true) {
 	$old_settings = kontrol_id_get_settings();
 	$settings = array_merge(kontrol_id_defaults(), is_array($settings) ? $settings : array());
+	$recovered = kontrol_id_wpad_recover_settings($old_settings);
+	foreach (array('wpad_file_owned', 'wpad_dhcp_ownership', 'wpad_dns_ownership') as $field) {
+		if (empty($settings[$field]) && !empty($recovered[$field])) {
+			$settings[$field] = $recovered[$field];
+		}
+	}
 	$snapshot = array(
 		'dhcpd' => config_get_path('dhcpd', array()),
 		'unbound' => config_get_path('unbound', array()),
@@ -671,7 +758,9 @@ function kontrol_id_wpad_apply_settings($settings, $sync = true, $restart_webgui
 		config_set_path('dnsmasq', $snapshot['dnsmasq']);
 		kontrol_id_set_settings($old_settings);
 		foreach ($snapshot['paths'] as $path => $path_snapshot) {
-			kontrol_id_wpad_restore_path($path, $path_snapshot);
+			if (kontrol_id_wpad_capture_path($path) !== $path_snapshot) {
+				kontrol_id_wpad_restore_path($path, $path_snapshot);
+			}
 		}
 		write_config('Kontrol-ID WPAD update rolled back after validation or service failure.');
 		try {
@@ -708,8 +797,9 @@ function kontrol_id_login_template_path($template_id) {
 	return KONTROL_ID_LOGIN_TEMPLATE_DIR . '/' . $catalog[$template_id];
 }
 
-function kontrol_id_authserver_options() {
-	$options = array(array('name' => 'Local Database', 'value' => 'Local Database'));
+function kontrol_id_authserver_options($directory_only = false) {
+	$options = array($directory_only ? array('name' => 'Select an AD server', 'value' => '') :
+		array('name' => 'Local Database', 'value' => 'Local Database'));
 	foreach (config_get_path('system/authserver', array()) as $server) {
 		if (!is_array($server) || ($server['type'] ?? '') !== 'ldap' || empty($server['name'])) {
 			continue;
@@ -774,36 +864,73 @@ function kontrol_id_ca_options() {
 }
 
 function kontrol_id_authenticate_basic($username, $password) {
-	if (!is_string($username) || !is_string($password) || $username === '' ||
+	if (!is_string($username) || !is_string($password) || $username === '' || $password === '' ||
 		strlen($username) > 255 || strlen($password) > 4096 ||
 		!preg_match('/^[A-Za-z0-9_.@\\-\\\\]+$/D', $username)) {
 		return false;
 	}
 
 	$settings = kontrol_id_get_settings();
-	$authcfg = auth_get_authserver($settings['auth_server']);
-	if (!is_array($authcfg)) {
+	$mode = $settings['basic_auth_mode'];
+	$authcfg = kontrol_id_password_backend($mode, $settings['basic_auth_server'], $username, $account);
+	if (!$authcfg) {
 		return false;
+	}
+	if ($authcfg['type'] === 'ldap') {
+		return kontrol_id_authenticate_basic_directory($account, $password, $authcfg, $settings['basic_ad_groups'],
+			$mode === 'local_ad' && strpbrk($username, '@\\') !== false ? $username : null);
 	}
 	$attributes = array('nas_identifier' => 'kontrol-id-' . gethostname());
-	if (!authenticate_user($username, $password, $authcfg, $attributes)) {
+	if (!authenticate_user($account, $password, $authcfg, $attributes)) {
 		return false;
 	}
 
-	if (($authcfg['type'] ?? '') === 'ldap') {
-		$groups = @ldap_get_groups($username, $authcfg);
-		$groups = array_map('strtolower', is_array($groups) ? $groups : array());
-		foreach (array_filter(array_map('trim', explode(',', $settings['ad_groups']))) as $group) {
-			if (in_array(strtolower($group), $groups, true)) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	$user = kontrol_id_extract_item(getUserEntry($username));
+	$user = kontrol_id_extract_item(getUserEntry($account));
 	$groups = is_array($user) ? local_user_get_groups($user, true) : array();
-	return in_array($settings['local_group'], is_array($groups) ? $groups : array(), true);
+	return in_array($settings['basic_local_group'], is_array($groups) ? $groups : array(), true);
+}
+
+function kontrol_id_authenticate_basic_directory($account, $password, $server, $groups, $qualified_login) {
+	// Native LDAPS materializes the configured CA under varrun_path/certs.
+	// Give this unprivileged helper a private directory for this cache miss.
+	$runtime = g_get('varrun_path');
+	$private = null;
+	$has_tls_ca = !empty($server['ldap_caref']) && !str_contains($server['ldap_urltype'] ?? '', 'Standard');
+	try {
+		if ($has_tls_ca && $server['ldap_caref'] !== 'global') {
+			$dir = sys_get_temp_dir() . '/kontrol-id-ldap-' . bin2hex(random_bytes(16));
+			if (!mkdir($dir, 0700)) { return false; }
+			$private = $dir;
+			g_set('varrun_path', $dir, true);
+		}
+		// OpenLDAP copies global TLS options when allocating a connection.
+		// Prepare the current trust store before native auth allocates its own handle.
+		if ($has_tls_ca) {
+			$setup = ldap_connect('ldap://localhost');
+			if (!$setup) { return false; }
+			try {
+				ldap_setup_caenv($setup, $server);
+				if (!ldap_set_option(null, LDAP_OPT_X_TLS_REQUIRE_CERT, LDAP_OPT_X_TLS_HARD) ||
+				    ($private !== null && !glob($private . '/certs/*.0'))) {
+					return false;
+				}
+			} finally { ldap_unbind($setup); }
+		}
+		$attributes = array('nas_identifier' => 'kontrol-id-' . gethostname());
+		unset($_SESSION['ldapdn']);
+		return authenticate_user($account, $password, $server, $attributes) &&
+			($qualified_login === null || kontrol_id_portal_qualified_account($server, $qualified_login)) &&
+			kontrol_id_directory_authorized($account, $server, $groups, false);
+	} catch (Throwable $error) {
+		return false;
+	} finally {
+		if ($private !== null) {
+			g_set('varrun_path', $runtime, true);
+			foreach (glob($private . '/certs/*.0') ?: [] as $cert) { unlink($cert); }
+			if (is_dir($private . '/certs')) { rmdir($private . '/certs'); }
+			rmdir($private);
+		}
+	}
 }
 
 function kontrol_id_authenticate_administrator($username, $password) {
@@ -841,12 +968,43 @@ function kontrol_id_authenticate_administrator($username, $password) {
 	return in_array('admins', is_array($groups) ? $groups : array(), true);
 }
 
+// The XML configuration and expiry timestamps use seconds. Only whole hours
+// are offered by the two administrative forms.
+function kontrol_id_portal_duration_hours($seconds) {
+	return max(1, min(168, intdiv((int)$seconds, 3600)));
+}
+
+function kontrol_id_portal_duration_options() {
+	$options = array();
+	for ($hours = 1; $hours <= 168; ++$hours) {
+		$options[] = array('name' => (string)$hours, 'value' => (string)($hours * 3600));
+	}
+	return $options;
+}
+
+/* Releases through _92 shared these values with the portal. Copy only
+ * missing keys so subsequent edits and restores keep the policies separate. */
+function kontrol_id_migrate_basic_settings($settings) {
+	foreach (array('auth_server', 'local_group', 'ad_groups') as $key) {
+		if (!array_key_exists('basic_' . $key, $settings)) {
+			$settings['basic_' . $key] = $settings[$key];
+		}
+	}
+	if (!array_key_exists('basic_auth_mode', $settings)) {
+		$settings['basic_auth_mode'] = $settings['basic_auth_server'] === 'Local Database' ? 'local' : 'ad';
+	}
+	return $settings;
+}
+
 function kontrol_id_get_settings() {
 	$settings = config_get_path('installedpackages/kontrolid/config/0', array());
 	if (!is_array($settings)) {
 		$settings = array();
 	}
-	return array_merge(kontrol_id_defaults(), $settings);
+	$settings = kontrol_id_migrate_basic_settings(array_merge(kontrol_id_defaults(), $settings));
+	$settings['portal_auth_mode'] = kontrol_id_portal_mode($settings);
+	$settings['portal_ttl'] = (string)(3600 * kontrol_id_portal_duration_hours($settings['portal_ttl']));
+	return $settings;
 }
 
 function kontrol_id_normalize_tls_bypass_sites($value, &$invalid = null) {
@@ -1074,6 +1232,8 @@ function kontrol_id_tab_definitions() {
 	);
 	$tabs = array_merge($tabs, array(
 		array('key' => 'wpad', 'text' => 'WPAD', 'url' => '/kontrol_id_wpad.php'),
+		array('key' => 'access', 'text' => 'Access Portal', 'url' => '/kontrol_id_access.php'),
+		array('key' => 'iot', 'text' => 'IoT & Industrial/Office Devices', 'url' => '/kontrol_id_iot.php'),
 		array('key' => 'status', 'text' => 'Status & Enrollment', 'url' => '/kontrol_id_status.php'),
 		array('key' => 'domain', 'text' => 'Domain & Keytab', 'url' => '/kontrol_id_domain.php'),
 		array('key' => 'policy', 'text' => 'AD Policy', 'url' => '/kontrol_id_policy.php'),
@@ -1091,24 +1251,154 @@ function kontrol_id_tab_definitions() {
 	return $tabs;
 }
 
+/* Each field group is active if any clause matches. A clause matches when
+ * all its selectors have one of the listed values. Share these rules with
+ * the browser and the POST handler; disabled controls are absent on Save. */
+function kontrol_id_general_field_rules($settings, $domain_setup = false) {
+	$explicit = array('access_mode' => array('explicit'));
+	$explicit_modes = array('access_mode' => array('explicit', 'explicit_identity', 'explicit_no_identity'));
+	$transparent = array('access_mode' => array('transparent', 'transparent_no_identity'));
+	$endpoint = array('access_mode' => array('transparent', 'explicit_identity'));
+	$https = array('traffic_mode' => array('http_https'));
+	$basic = $explicit + array('explicit_auth' => array('basic'));
+	$domain_auth = $explicit + array('explicit_auth' => array('kerberos', 'kerberos_ntlm', 'ntlm'));
+	$domain = ($domain_setup || ($settings['ad_policy_enable'] ?? '') === 'on' ||
+		is_file(KONTROL_ID_SAMBA_PRIVATE . '/secrets.tdb') || is_file(KONTROL_ID_KEYTAB))
+		? array(array()) : array($domain_auth);
+	$network_portal = ($settings['access_enable'] ?? '') === 'on';
+	$redirect = $endpoint + array('unknown_action' => array('portal'));
+	$local_portal = $network_portal ? $endpoint : $redirect + array('portal_url' => array(''));
+	$mobile_portal = array('access_mode'=>array('explicit_identity'), 'mobile_listener'=>array('on'));
+	$portals = $network_portal ? array(array()) : array($local_portal, $mobile_portal);
+	$local = array('auth_server' => array('Local Database'));
+	$ldap = array('auth_server' => array_values(array_diff(
+		array_column(kontrol_id_authserver_options(), 'value'), $local['auth_server'])));
+	$backends = $local_groups = $ad_groups = array();
+	foreach ($portals as $clause) {
+		$directory_portal = $clause + array('portal_auth_mode' => array('ad', 'local_ad'));
+		$backends[] = $directory_portal;
+		$ad_groups[] = $directory_portal + $ldap;
+		$local_groups[] = $clause + array('portal_auth_mode' => array('local', 'local_ad'));
+	}
+
+	return array(
+		array(array('mobile_listener'), array(array('access_mode'=>array('explicit_identity')))),
+		array(array('mobile_interface','mobile_port'), array(array('access_mode'=>array('explicit_identity'), 'mobile_listener'=>array('on')))),
+		array(array('explicit_auth'), array($explicit)),
+		array(array('basic_auth_mode'), array($basic)),
+		array(array('basic_auth_server'), array($basic + array('basic_auth_mode' => array('ad', 'local_ad')))),
+		array(array('basic_local_group'), array($basic + array('basic_auth_mode' => array('local', 'local_ad')))),
+		array(array('basic_ad_groups'), array($basic + array('basic_auth_mode' => array('ad', 'local_ad'),
+			'basic_auth_server' => $ldap['auth_server']))),
+		array(array('ad_domain', 'ad_dc', 'ad_workgroup'), $domain),
+		array(array('proxy_fqdn'), ($settings['wpad_enable'] ?? '') === 'on' ?
+			array(array()) : array_merge($domain, array($explicit_modes))),
+		array(array('winrm_port', 'connect_timeout_ms', 'request_timeout_ms', 'verify_peer', 'verify_host',
+			'positive_ttl', 'negative_ttl', 'stale_ttl', 'unknown_user', 'unknown_action', 'identity_scope', 'debug'), array($endpoint)),
+		array(array('identity_scope_interfaces', 'identity_scope_sources'),
+			array($endpoint + array('identity_scope' => array('selected')))),
+		array(array('bypass_private_destinations', 'bypass_sources', 'bypass_destinations'), array($transparent)),
+		array(array('download_limiter'), array($explicit_modes)),
+		array(array('upload_limiter'), array($explicit_modes + array('download_limiter' =>
+			array_map('strval', array_column(config_get_path('dnshaper/queue', array()), 'number'))))),
+		array(array('block_quic'), array($transparent + $https)),
+		array(array('tls_bypass_sites', 'https_intercept_port'), array($https)),
+		array(array('portal_url'), $network_portal ? array() : array($redirect)),
+		array(array('manage_portal_certificate'), array($local_portal + array('portal_url' => array('')))),
+		array(array('login_template', 'admin_contact', 'portal_ttl'), array($local_portal, $mobile_portal)),
+		array(array('auth_server'), $backends),
+		array(array('portal_auth_mode'), $portals),
+		array(array('local_group'), $local_groups),
+		array(array('ad_groups'), $ad_groups)
+	);
+}
+
+function kontrol_id_inactive_general_values($post, $saved, $domain_setup) {
+	$inactive = array();
+	foreach (kontrol_id_general_field_rules($saved, $domain_setup) as [$fields, $alternatives]) {
+		foreach ($alternatives as $clause) {
+			foreach ($clause as $selector => $values) {
+				$value = $post[$selector] ?? $saved[$selector] ?? '';
+				if (!is_scalar($value) || !in_array(trim((string)$value), $values, true)) {
+					continue 2;
+				}
+			}
+			continue 2;
+		}
+		foreach ($fields as $field) {
+			$inactive[$field] = $saved[$field] ?? '';
+		}
+	}
+	return $inactive;
+}
+
 function kontrol_id_print_general_auth_visibility() {
+	$domain_setup = ($_GET['kid_domain_setup'] ?? $_POST['kid_domain_setup'] ?? '') === '1';
+	$rules = kontrol_id_general_field_rules(kontrol_id_get_settings(), $domain_setup);
 ?>
+<style>
+.kid-inactive .control-label, .kid-inactive .help-block { color: var(--bs-secondary-color, GrayText); }
+.kid-inactive :disabled { cursor: not-allowed; }
+.kid-directory-dialog .modal-content {
+	display: flex;
+	flex-direction: column;
+	max-height: calc(100vh - 60px);
+	max-height: calc(100dvh - 60px);
+}
+.kid-directory-dialog .modal-header, .kid-directory-dialog .modal-footer { flex: none; }
+.kid-directory-dialog .modal-body { overflow: auto; min-height: 0; overflow-wrap: anywhere; }
+.kid-directory-dialog .breadcrumb { margin: 10px 0; }
+.kid-directory-dialog .breadcrumb button { padding: 0; vertical-align: baseline; }
+.kid-directory-dialog .list-group { margin-bottom: 0; }
+.kid-directory-dialog .list-group-item { text-align: start; white-space: normal; }
+.kid-directory-dialog button.list-group-item { width: 100%; }
+.kid-directory-dialog .list-group-item label { display: block; cursor: pointer; font-weight: normal; margin: 0; }
+.kid-directory-dialog .kid-ad-selected { margin-bottom: 8px; }
+.kid-directory-dialog .kid-ad-selected button { margin: 2px; white-space: normal; }
+@media (max-width: 767px) {
+	.kid-directory-dialog .modal-dialog { margin: 10px; width: auto; }
+	.kid-directory-dialog .modal-content { max-height: calc(100vh - 20px); max-height: calc(100dvh - 20px); }
+}
+</style>
 <script type="text/javascript">
 //<![CDATA[
 events.push(function() {
-	function kontrolIdUpdateExplicitAuthVisibility() {
-		var accessMode = $('#access_mode').val();
-		var explicitMode = (accessMode === 'explicit');
-		var transparentMode = (accessMode === 'transparent' || accessMode === 'transparent_no_identity');
-		var transparentHttps = transparentMode && ($('#traffic_mode').val() === 'http_https');
-		$('#explicit_auth').closest('.form-group').toggle(explicitMode);
-		$('#block_quic').closest('.form-group').toggle(transparentHttps);
+	var rules = <?=json_encode($rules, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT)?>;
+	var form = $('#access_mode').closest('form');
+<?php if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET'): ?>
+	// The package editor reads raw config, including older records with a single selected server.
+	var savedAuth = <?=json_encode(array_intersect_key(kontrol_id_get_settings(),
+		array_flip(['portal_auth_mode','basic_auth_mode','basic_auth_server','basic_local_group','basic_ad_groups'])), JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE)?>;
+	if (savedAuth.basic_auth_server === 'Local Database') savedAuth.basic_auth_server = '';
+	Object.keys(savedAuth).forEach(function(key) { form.find('#' + key).val(savedAuth[key]); });
+<?php endif; ?>
+<?php if ($domain_setup): ?>
+	$('<input>', {type: 'hidden', name: 'kid_domain_setup', value: '1'}).appendTo(form);
+<?php endif; ?>
+	function refresh() {
+		rules.forEach(function(group) {
+			var active = group[1].some(function(clause) {
+				return Object.keys(clause).every(function(name) {
+					return clause[name].indexOf(String(form.find('[name="' + name + '"]').val() || '').trim()) !== -1;
+				});
+			});
+			group[0].forEach(function(name) {
+				var controls = form.find('[name="' + name + '"], [name="' + name + '[]"]');
+				controls.prop('disabled', !active).closest('.form-group').toggleClass('kid-inactive', !active);
+			});
+		});
 	}
-	$('#access_mode, #traffic_mode').on('change', kontrolIdUpdateExplicitAuthVisibility);
-	kontrolIdUpdateExplicitAuthVisibility();
+	form.on('change', '#access_mode, #mobile_listener, #explicit_auth, #traffic_mode, #identity_scope, #unknown_action, #download_limiter, #auth_server, #basic_auth_mode, #basic_auth_server, #portal_auth_mode', refresh);
+	form.on('input', '#portal_url', refresh);
+	refresh();
 });
 //]]>
 </script>
+<?php
+	echo new Modal('Directory security groups', 'kid-ad-directory', true, false);
+	echo new Modal('Basic proxy directory groups', 'kid-basic-directory', true, false);
+?>
+<script src="/kontrol-id/directory.js?v=<?=filemtime('/usr/local/www/kontrol-id/directory.js')?>"></script>
 <?php
 }
 
@@ -1313,13 +1603,26 @@ function kontrol_id_handle_settings_transfer_request() {
 	}
 
 	$errors = array();
+	$settings_before_import = config_get_path('installedpackages', array());
 	$payload = trim((string)($_POST['kontrol_id_import_payload'] ?? ''));
 	$local_wpad_ownership = array_intersect_key(kontrol_id_get_settings(), array_flip(array(
-		'wpad_file_owned', 'wpad_dhcp_ownership', 'wpad_dns_ownership'
+		'wpad_file_owned', 'wpad_dhcp_ownership', 'wpad_dns_ownership', 'access_dhcp_ownership'
 	)));
 	if ($payload === '') {
 		$errors[] = gettext('Choose a valid Kontrol-ID or legacy package XML export file before importing.');
 	} elseif (e2guardian_import_settings_xml($payload, $errors)) {
+		try {
+			kontrol_id_ensure_storage();
+			$station_db = new SQLite3(KONTROL_ID_DB);
+			$station_db->busyTimeout(1000);
+			kontrol_id_station_restore_metadata($station_db,
+				config_get_path('installedpackages/kontrolidstations/config', array()));
+			$station_db->close();
+		} catch (Throwable $error) {
+			config_set_path('installedpackages', $settings_before_import);
+			file_notice('Kontrol-ID', gettext('Station identity restore failed; settings were not imported.'), $error->getMessage(), 'danger');
+			return;
+		}
 		$imported_settings = kontrol_id_get_settings();
 		kontrol_id_set_settings(array_merge($imported_settings, $local_wpad_ownership));
 		write_config('Kontrol-ID package settings imported from configuration backup.');
@@ -1352,6 +1655,24 @@ if (isset($pkg) && is_array($pkg)) {
 
 function kontrol_id_set_settings($settings) {
 	config_set_path('installedpackages/kontrolid/config/0', $settings);
+}
+
+function kontrol_id_restore_unedited_general_settings(array $before, array $fields) {
+	/* pkg_edit.php replaces the complete package record with XML form fields.
+	 * Preserve other tabs and internal state server-side, never as hidden
+	 * browser inputs containing credentials or client-controlled ownership. */
+	$editable = array();
+	foreach ($fields as $field) {
+		if (!empty($field['fieldname'])) {
+			$editable[$field['fieldname']] = true;
+		}
+	}
+	$current = config_get_path('installedpackages/kontrolid/config/0', array());
+	$merged = array_merge($current, array_diff_key($before, $editable));
+	if ($merged !== $current) {
+		kontrol_id_set_settings($merged);
+		write_config('Kontrol-ID: preserved settings managed by other tabs after General save.');
+	}
 }
 
 function kontrol_id_extract_item($lookup) {
@@ -1390,7 +1711,9 @@ function kontrol_id_ensure_defaults() {
 		'Entre em contato com o administrador da rede para solicitar sua credencial.') {
 		$current['admin_contact'] = $defaults['admin_contact'];
 	}
-	$merged = array_merge($defaults, $current);
+	$merged = kontrol_id_migrate_basic_settings(array_merge($defaults, $current));
+	$merged['portal_auth_mode'] = kontrol_id_portal_mode($merged);
+	$merged['portal_ttl'] = (string)(3600 * kontrol_id_portal_duration_hours($merged['portal_ttl']));
 	if ($merged != $current) {
 		kontrol_id_set_settings($merged);
 		return true;
@@ -1928,6 +2251,7 @@ function kontrol_id_ensure_storage() {
 	if (!class_exists('SQLite3')) {
 		throw new Exception('The PHP SQLite3 extension is required by Kontrol-ID.');
 	}
+	$new_station_db = !is_file(KONTROL_ID_DB);
 	$db = new SQLite3(KONTROL_ID_DB);
 	$db->busyTimeout(1000);
 	$db->exec('PRAGMA journal_mode=WAL');
@@ -1989,6 +2313,11 @@ function kontrol_id_ensure_storage() {
 		'code_hash TEXT PRIMARY KEY, pkce_challenge TEXT NOT NULL, hostname TEXT NOT NULL, ' .
 		"fqdn TEXT NOT NULL DEFAULT '', approved_by TEXT NOT NULL, created_at INTEGER NOT NULL, " .
 		'expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0)');
+	kontrol_id_station_identity_schema($db);
+	if ($new_station_db) {
+		kontrol_id_station_restore_metadata($db,
+			config_get_path('installedpackages/kontrolidstations/config', array()));
+	}
 	/* Removed stations are not an inventory or revocation list. A signed
 	 * unenrollment deletes the row, and this migration clears legacy rows. */
 	$db->exec('DELETE FROM endpoints WHERE revoked<>0');
@@ -3494,6 +3823,130 @@ function kontrol_id_update_quic_bypass_aliases($engine, $enabled) {
 	config_set_path('aliases/alias', $aliases);
 }
 
+/* Resolve configured VLAN interfaces to their attached subnets. Routed VLANs
+ * can instead be entered as source networks, ranges or host/network aliases.
+ * Only concrete IP entries reach the native engine; no DNS lookup is done per
+ * request. Preserve delimiters in config.xml just like the bypass textareas. */
+function kontrol_id_identity_scope_entry($entry) {
+	$entry = trim((string)$entry);
+	if (is_ipaddr($entry)) {
+		return inet_ntop(inet_pton($entry));
+	}
+	if (preg_match('/^([^\/]+)\/([0-9]{1,3})$/', $entry, $match) &&
+		is_ipaddr($match[1])) {
+		$bits = (int)$match[2];
+		if ($bits <= (is_ipaddrv4($match[1]) ? 32 : 128)) {
+			return gen_subnet($match[1], $bits) . '/' . $bits;
+		}
+	}
+	if (substr_count($entry, '-') === 1) {
+		list($first, $last) = array_map('trim', explode('-', $entry, 2));
+		if (is_ipaddr($first) && is_ipaddr($last)) {
+			$a = inet_pton($first);
+			$b = inet_pton($last);
+			if (strlen($a) === strlen($b) && strcmp($a, $b) <= 0) {
+				return inet_ntop($a) . '-' . inet_ntop($b);
+			}
+		}
+	}
+	return null;
+}
+
+function kontrol_id_resolve_identity_scope(array $settings) {
+	$scope = $settings['identity_scope'] ?? 'all';
+	if (!in_array($scope, array('all', 'selected'), true)) {
+		throw new Exception('Select a valid identification requirement scope.');
+	}
+	if ($scope === 'all') {
+		return array('scope' => 'all', 'sources' => array());
+	}
+	if (!function_exists('get_interface_subnet')) {
+		require_once('interfaces.inc');
+	}
+	$sources = array();
+	$interfaces = preg_split('/[;,\s]+/',
+		kontrol_id_normalize_interfaces($settings['identity_scope_interfaces'] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+	$configured = config_get_path('interfaces', array());
+	foreach ($interfaces as $interface) {
+		if (!isset($configured[$interface])) {
+			throw new Exception("Identification interface '{$interface}' is not configured.");
+		}
+		$networks = array();
+		$v4 = get_interface_ip($interface);
+		$v6 = get_interface_ipv6($interface);
+		if (is_ipaddrv4($v4) && is_numeric($prefix = get_interface_subnet($interface))) {
+			$networks[] = $v4 . '/' . $prefix;
+		}
+		if (is_ipaddrv6($v6) && is_numeric($prefix = get_interface_subnetv6($interface))) {
+			$networks[] = $v6 . '/' . $prefix;
+		}
+		if (empty($networks)) {
+			throw new Exception("Identification interface '{$interface}' has no usable source subnet. Enter its routed networks explicitly instead.");
+		}
+		foreach ($networks as $network) {
+			$normalized = kontrol_id_identity_scope_entry($network);
+			if ($normalized === null) {
+				throw new Exception("Identification interface '{$interface}' has an invalid source subnet.");
+			}
+			$sources[] = $normalized;
+		}
+	}
+	$input = (string)($settings['identity_scope_sources'] ?? '');
+	if (strlen($input) > 16384) {
+		throw new Exception('Identification source entries must not exceed 16384 characters.');
+	}
+	$input = preg_replace('/\s*-\s*/', '-', $input);
+	$aliases_ready = false;
+	foreach (preg_split('/[;,\s]+/', $input, -1, PREG_SPLIT_NO_EMPTY) as $entry) {
+		$normalized = kontrol_id_identity_scope_entry($entry);
+		if ($normalized !== null) {
+			$sources[] = $normalized;
+			continue;
+		}
+		$alias = null;
+		foreach (config_get_path('aliases/alias', array()) as $candidate) {
+			if (($candidate['name'] ?? '') === $entry) {
+				$alias = $candidate;
+				break;
+			}
+		}
+		if (!is_array($alias) || !in_array($alias['type'] ?? '', array('host', 'network'), true)) {
+			throw new Exception("Invalid identification source '{$entry}'. Use an IP, CIDR, address range, or host/network alias.");
+		}
+		if (!function_exists('filter_expand_alias_array')) {
+			require_once('filter.inc');
+		}
+		if (!$aliases_ready) {
+			/* Native expansion uses a process-local alias cache. Refresh it
+			 * after restore/XMLRPC or an alias edit before resolving sources. */
+			alias_make_table();
+			$aliases_ready = true;
+		}
+		$expanded = array_filter(filter_expand_alias_array($entry), 'strlen');
+		if (empty($expanded)) {
+			throw new Exception("Identification alias '{$entry}' is empty.");
+		}
+		foreach ($expanded as $address) {
+			if ($address === '\\') {
+				continue; // Native PF alias formatting may insert continuations.
+			}
+			$normalized = kontrol_id_identity_scope_entry($address);
+			if ($normalized === null) {
+				throw new Exception("Identification alias '{$entry}' must contain only IP addresses, CIDRs or address ranges.");
+			}
+			$sources[] = $normalized;
+		}
+		if (count($sources) > 8192) {
+			throw new Exception('Identification scope must not exceed 8192 expanded entries.');
+		}
+	}
+	$sources = array_values(array_unique($sources));
+	if (empty($sources) || count($sources) > 8192) {
+		throw new Exception('Select at least one interface or enter source networks for required identification (maximum 8192 entries).');
+	}
+	return array('scope' => 'selected', 'sources' => $sources);
+}
+
 function kontrol_id_apply_standalone_engine($enabled) {
 	$settings = kontrol_id_get_settings();
 	$engine = config_get_path('installedpackages/e2guardian/config/0', array());
@@ -3509,6 +3962,10 @@ function kontrol_id_apply_standalone_engine($enabled) {
 	$engine['enable_dg'] = $enabled ? 'on' : '';
 	$engine['interface'] = kontrol_id_normalize_interfaces($settings['intercept_interfaces']);
 	$engine['filterports'] = (string)($settings['http_proxy_port'] ?? '3128');
+	$mobile = $enabled ? kontrol_id_mobile_endpoint($settings) : null;
+	$engine['kid_mobile_port'] = $mobile['port'] ?? '';
+	$engine['kid_mobile_ip'] = $mobile['ip'] ?? '';
+	$engine['kid_mobile_interface'] = $mobile['interface'] ?? '';
 	$engine['parentmode'] = 'direct';
 	$engine['proxyip'] = '';
 	$engine['proxyport'] = '';
@@ -3631,18 +4088,34 @@ function kontrol_id_apply_standalone_engine($enabled) {
 	$identity_action = in_array(($settings['unknown_action'] ?? ''),
 		array('portal', 'deny', 'allow'), true) ?
 		$settings['unknown_action'] : 'deny';
-	$identity_portal = preg_replace('/[\r\n\'\\\\]/', '', kontrol_id_portal_url());
+	$identity_portal = kontrol_id_access_enabled($settings)
+		? kontrol_id_access_portal_url($settings) : kontrol_id_portal_url();
+	$identity_portal = preg_replace('/[\r\n\'\\\\]/', '', $identity_portal);
+	try {
+		$required_scope = kontrol_id_resolve_identity_scope($settings);
+	} catch (Exception $error) {
+		/* Imported/stale interface or alias configuration must not silently
+		 * disable the identification gate. The form rejects invalid input. */
+		$required_scope = array('scope' => 'all', 'sources' => array());
+		log_error('[Kontrol-ID] Invalid identification scope; requiring identification on all networks: ' . $error->getMessage());
+	}
+	kontrol_id_atomic_write(KONTROL_ID_IDENTITY_SCOPE_FILE,
+		"# Managed by Kontrol-ID.\nscope=" . $required_scope['scope'] . "\n" .
+		(empty($required_scope['sources']) ? '' : implode("\n", $required_scope['sources']) . "\n"));
 	$identity_config = "# Managed by Kontrol-ID.\n" .
 		"plugname = 'kontrol-identity'\n" .
 		"story_function = 'auth_ip'\n" .
 		"helper_program = '/usr/local/libexec/kontrol-identity-helper'\n" .
 		"helper_config = '" . KONTROL_ID_CONF . "'\n" .
+		($mobile ? "mobile_port = {$mobile['port']}\n" : '') .
 		"helper_children = " . $identity_helpers . "\n" .
 		"helper_timeout_ms = " . $identity_timeout . "\n" .
 		"ipgroups = '/usr/local/etc/e2guardian/lists/authplugins/ipgroups'\n" .
 		"usergroups = '/usr/local/etc/e2guardian/lists/authplugins/filtergroupslist'\n" .
 		"unknown_user = '" . ($settings['unknown_user'] ?? 'unknown') . "'\n" .
 		"unknown_action = '" . $identity_action . "'\n" .
+		"required_sources = '" . KONTROL_ID_IDENTITY_SCOPE_FILE . "'\n" .
+		(kontrol_id_access_enabled($settings) ? "network_required_sources = '" . KID_ACCESS_SCOPE . "'\n" : '') .
 		"portal_url = '" . $identity_portal . "'\n" .
 		"defaulttransparentfiltergroup = 1\n";
 	kontrol_id_atomic_write(KONTROL_ID_ENGINE_IDENTITY_CONF,
@@ -3725,7 +4198,7 @@ function kontrol_id_chain_status() {
 			'plugin' => 'kontrol-basic.conf',
 			'configs' => array(KONTROL_ID_ENGINE_BASIC_AUTH_CONF => 'kontrol-basic'),
 			'label' => 'HTTP Basic',
-			'detail' => 'Native Basic authentication through the selected Kontrol server',
+			'detail' => 'HTTP Basic authentication using the account sources configured under General',
 			'ready' => is_executable('/usr/local/libexec/kontrol-basic-auth')
 		)
 	);
@@ -3796,6 +4269,34 @@ function kontrol_id_chain_status() {
 
 function kontrol_id_validate(&$post, &$input_errors) {
 	unset($post['_kontrol_id_activation_deferred']);
+	$saved = kontrol_id_get_settings();
+	$inactive = kontrol_id_inactive_general_values($post, $saved,
+		($post['kid_domain_setup'] ?? '') === '1');
+	$post = array_replace($post, $inactive);
+	if (kontrol_id_access_enabled()) {
+		try { kontrol_id_access_runtime(array_merge(kontrol_id_get_settings(), $post)); }
+		catch (Throwable $e) { $input_errors[] = $e->getMessage(); }
+	}
+	$candidate = array_merge($saved, $post);
+	try {
+		$mobile = kontrol_id_mobile_endpoint($candidate);
+		if ($mobile) {
+			$used = array(80,443,(int)$candidate['http_proxy_port'],(int)$candidate['https_intercept_port'],
+				(int)config_get_path('system/webgui/port',443),(int)$candidate['access_http_port']);
+			if (in_array($mobile['port'], $used, true) ||
+			    array_diff(kontrol_id_listener_owners($mobile['port']), array('kontrol-id','e2guardian'))) {
+				$input_errors[] = 'The mobile listener port conflicts with another service.';
+			}
+			if (file_exists('/usr/local/www/cel.pac') || is_link('/usr/local/www/cel.pac')) {
+				$input_errors[] = 'An unmanaged cel.pac already exists in the web root.';
+			}
+		}
+	} catch (Throwable $e) { $input_errors[] = $e->getMessage(); }
+	$duration = $post['portal_ttl'] ?? '';
+	if (!isset($inactive['portal_ttl']) && (!is_scalar($duration) || !ctype_digit((string)$duration) ||
+		(int)$duration < 3600 || (int)$duration > 604800 || (int)$duration % 3600 !== 0)) {
+		$input_errors[] = 'Choose a portal session duration from 1 to 168 whole hours.';
+	}
 	$numeric = array(
 		'http_proxy_port' => array(1, 65535),
 		'https_intercept_port' => array(1, 65535),
@@ -3805,10 +4306,10 @@ function kontrol_id_validate(&$post, &$input_errors) {
 		'positive_ttl' => array(5, 86400),
 		'negative_ttl' => array(1, 3600),
 		'stale_ttl' => array(0, 86400),
-		'portal_ttl' => array(60, 604800),
 		'engine_workers' => array(64, 20000)
 	);
 	foreach ($numeric as $field => $range) {
+		if (isset($inactive[$field])) { continue; }
 		if (!isset($post[$field]) || !is_numeric($post[$field]) ||
 			(int)$post[$field] < $range[0] || (int)$post[$field] > $range[1]) {
 			$input_errors[] = sprintf('%s must be between %d and %d.', $field, $range[0], $range[1]);
@@ -3816,7 +4317,7 @@ function kontrol_id_validate(&$post, &$input_errors) {
 	}
 	$http_port = (int)($post['http_proxy_port'] ?? 0);
 	$https_port = (int)($post['https_intercept_port'] ?? 0);
-	if ($http_port > 0 && $http_port === $https_port) {
+	if (!isset($inactive['https_intercept_port']) && $http_port > 0 && $http_port === $https_port) {
 		$input_errors[] = 'The HTTP proxy and transparent HTTPS listeners must use different ports.';
 	}
 
@@ -3827,7 +4328,7 @@ function kontrol_id_validate(&$post, &$input_errors) {
 		'HTTP proxy listener' => $http_port,
 		'HTTPS inspection listener' => $https_port
 	) as $label => $port) {
-		if ($port < 1 || $port > 65535) {
+		if (($label === 'HTTPS inspection listener' && isset($inactive['https_intercept_port'])) || $port < 1 || $port > 65535) {
 			continue;
 		}
 		if ($port === $webgui_port) {
@@ -3842,7 +4343,7 @@ function kontrol_id_validate(&$post, &$input_errors) {
 				implode(', ', $conflicting_owners) . '.';
 		}
 	}
-	if (!preg_match('/^[A-Za-z0-9_.@-]+$/', $post['unknown_user'] ?? '')) {
+	if (!isset($inactive['unknown_user']) && !preg_match('/^[A-Za-z0-9_.@-]+$/', $post['unknown_user'] ?? '')) {
 		$input_errors[] = 'Unknown user contains invalid characters.';
 	}
 	if (!in_array($post['access_mode'] ?? '', array(
@@ -3851,7 +4352,7 @@ function kontrol_id_validate(&$post, &$input_errors) {
 	), true)) {
 		$input_errors[] = 'Select a valid client access mode.';
 	}
-	if (!in_array($post['explicit_auth'] ?? '', array('kerberos', 'kerberos_ntlm', 'ntlm', 'basic'), true)) {
+	if (!isset($inactive['explicit_auth']) && !in_array($post['explicit_auth'] ?? '', array('kerberos', 'kerberos_ntlm', 'ntlm', 'basic'), true)) {
 		$input_errors[] = 'Select a valid explicit authentication method.';
 	}
 	if (!in_array($post['traffic_mode'] ?? '', array('http_only', 'http_https'), true)) {
@@ -3864,18 +4365,32 @@ function kontrol_id_validate(&$post, &$input_errors) {
 	if (!kontrol_id_ca_is_usable($selected_ca)) {
 		$input_errors[] = 'Select a valid certificate authority that includes its private key, is currently valid and is permitted to sign certificates.';
 	}
-	if (!in_array($post['unknown_action'] ?? '', array('portal', 'deny', 'allow'), true)) {
+	if (!isset($inactive['unknown_action']) && !in_array($post['unknown_action'] ?? '', array('portal', 'deny', 'allow'), true)) {
 		$input_errors[] = 'Select a valid unknown-user action.';
 	}
-	if (!isset(kontrol_id_login_template_catalog()[$post['login_template'] ?? ''])) {
+	$post['identity_scope'] = $post['identity_scope'] ?? 'all';
+	if (!isset($inactive['identity_scope_sources']) && strlen((string)($post['identity_scope_sources'] ?? '')) > 16384) {
+		$input_errors[] = 'Identification source entries must not exceed 16384 characters.';
+	}
+	$post['identity_scope_interfaces'] = kontrol_id_normalize_interfaces(
+		$post['identity_scope_interfaces'] ?? '');
+	$scope_input = preg_replace('/\s*-\s*/', '-', (string)($post['identity_scope_sources'] ?? ''));
+	$post['identity_scope_sources'] = implode(';', preg_split('/[;,\s]+/',
+		$scope_input, -1, PREG_SPLIT_NO_EMPTY));
+	try {
+		if (!isset($inactive['identity_scope'])) { kontrol_id_resolve_identity_scope($post); }
+	} catch (Exception $error) {
+		$input_errors[] = $error->getMessage();
+	}
+	if (!isset($inactive['login_template']) && !isset(kontrol_id_login_template_catalog()[$post['login_template'] ?? ''])) {
 		$input_errors[] = 'Select a valid login page template.';
 	}
-	if (strlen((string)($post['admin_contact'] ?? '')) > 8192) {
+	if (!isset($inactive['admin_contact']) && strlen((string)($post['admin_contact'] ?? '')) > 8192) {
 		$input_errors[] = 'Administrator Message must not exceed 8192 characters.';
 	}
 	foreach (array('bypass_sources', 'bypass_destinations') as $field) {
 		$value = (string)($post[$field] ?? '');
-		if (strlen($value) > 16384) {
+		if (!isset($inactive[$field]) && strlen($value) > 16384) {
 			$input_errors[] = $field . ' must be no longer than 16384 characters.';
 		}
 	}
@@ -3887,9 +4402,9 @@ function kontrol_id_validate(&$post, &$input_errors) {
 		$post['bypass_sources'] ?? '');
 	$post['bypass_destinations'] = kontrol_id_normalize_destination_bypass(
 		$post['bypass_destinations'] ?? '');
-	if (strlen((string)($post['tls_bypass_sites'] ?? '')) > 16384) {
+	if (!isset($inactive['tls_bypass_sites']) && strlen((string)($post['tls_bypass_sites'] ?? '')) > 16384) {
 		$input_errors[] = 'TLS inspection bypass sites must be no longer than 16384 characters.';
-	} else {
+	} elseif (!isset($inactive['tls_bypass_sites'])) {
 		$invalid_tls_bypass = array();
 		$normalized_tls_bypass = kontrol_id_normalize_tls_bypass_sites(
 			$post['tls_bypass_sites'] ?? '', $invalid_tls_bypass);
@@ -3908,26 +4423,59 @@ function kontrol_id_validate(&$post, &$input_errors) {
 		}
 	}
 	foreach (array('download_limiter', 'upload_limiter') as $field) {
-		if (!in_array((string)($post[$field] ?? 'none'), $valid_limiters, true)) {
+		if (!isset($inactive[$field]) && !in_array((string)($post[$field] ?? 'none'), $valid_limiters, true)) {
 			$input_errors[] = 'Select a valid traffic limiter for ' . $field . '.';
 		}
 	}
-	if (!empty($post['portal_url']) && filter_var($post['portal_url'], FILTER_VALIDATE_URL) === false) {
+	if (!isset($inactive['portal_url']) && !empty($post['portal_url']) && filter_var($post['portal_url'], FILTER_VALIDATE_URL) === false) {
 		$input_errors[] = 'Portal URL is invalid.';
 	}
 	$explicit_domain_auth = ($post['access_mode'] ?? '') === 'explicit' &&
 		in_array($post['explicit_auth'] ?? '', array('kerberos', 'kerberos_ntlm', 'ntlm'), true);
 	$explicit_basic_auth = ($post['access_mode'] ?? '') === 'explicit' &&
 		($post['explicit_auth'] ?? '') === 'basic';
+	if (!isset($inactive['portal_auth_mode'])) {
+		$mode = $candidate['portal_auth_mode'];
+		if (!in_array($mode, array('local', 'ad', 'local_ad'), true)) {
+			$input_errors[] = 'Select a valid portal authentication mode.';
+		}
+		if (in_array($mode, array('local', 'local_ad'), true) &&
+		    (!is_string($candidate['local_group']) || trim($candidate['local_group']) === '')) {
+			$input_errors[] = 'Configure the local allowed group for the portal.';
+		}
+		if (in_array($mode, array('ad', 'local_ad'), true)) {
+			if ((auth_get_authserver($candidate['auth_server'])['type'] ?? '') !== 'ldap') {
+				$input_errors[] = 'Select an LDAP authentication server for the portal.';
+			}
+			if (!is_string($candidate['ad_groups']) || trim($candidate['ad_groups'], " ,\t\n\r") === '') {
+				$input_errors[] = 'Configure at least one allowed AD group for the portal.';
+			}
+		}
+	}
+	foreach (array('ad_groups'=>'auth_server', 'basic_ad_groups'=>'basic_auth_server') as $field=>$server) {
+		if (isset($inactive[$field])) { continue; }
+		try {
+			kontrol_id_directory_selection($post[$field] ?? '', $post[$server] ?? '');
+		} catch (InvalidArgumentException $e) {
+			$input_errors[] = $e->getMessage();
+			if (!is_string($post[$field] ?? '')) { $post[$field] = ''; }
+		}
+	}
 	if ($explicit_basic_auth) {
-		$authcfg = auth_get_authserver($post['auth_server'] ?? '');
-		if (!is_array($authcfg)) {
-			$input_errors[] = 'Select a valid authentication server for HTTP Basic.';
-		} elseif (($authcfg['type'] ?? '') === 'ldap') {
-			if (empty(array_filter(array_map('trim', explode(',', $post['ad_groups'] ?? ''))))) {
+		$mode = $post['basic_auth_mode'] ?? '';
+		if (!in_array($mode, array('local', 'ad', 'local_ad'), true)) {
+			$input_errors[] = 'Select a valid HTTP Basic authentication mode.';
+		}
+		if (in_array($mode, array('ad', 'local_ad'), true)) {
+			if ((auth_get_authserver($post['basic_auth_server'] ?? '')['type'] ?? '') !== 'ldap') {
+				$input_errors[] = 'Select an LDAP authentication server for HTTP Basic.';
+			}
+			if (!is_string($post['basic_ad_groups'] ?? null) || trim($post['basic_ad_groups'], " ,\t\n\r") === '') {
 				$input_errors[] = 'Configure at least one allowed AD/LDAP group for HTTP Basic.';
 			}
-		} elseif (trim($post['local_group'] ?? '') === '') {
+		}
+		if (in_array($mode, array('local', 'local_ad'), true) &&
+		    (!is_string($post['basic_local_group'] ?? null) || trim($post['basic_local_group']) === '')) {
 			$input_errors[] = 'Configure the local allowed group for HTTP Basic.';
 		}
 	}
@@ -3972,10 +4520,12 @@ function kontrol_id_validate(&$post, &$input_errors) {
 			$post['enable'] = '';
 			$post['_kontrol_id_activation_deferred'] = implode(' ', $activation_prerequisites);
 		}
-		if (auth_get_authserver($post['auth_server'] ?? 'Local Database') === null) {
+		if (!isset($inactive['auth_server']) && auth_get_authserver($post['auth_server'] ?? 'Local Database') === null) {
 			$input_errors[] = 'The selected Kontrol authentication server does not exist.';
 		}
 	}
+	// Restore the original list and checkbox representation after form normalization.
+	$post = array_replace($post, $inactive);
 }
 
 function kontrol_id_manage_winbind($enabled) {
@@ -4007,6 +4557,7 @@ function kontrol_id_resync($sync = true, $force_engine_restart = false) {
 	global $savemsg;
 
 	$changed = kontrol_id_ensure_defaults();
+	$changed = kontrol_id_remove_mobile_mtls() || $changed;
 	$changed = kontrol_id_migrate_dashboard_widget() || $changed;
 	$changed = kontrol_id_prepare_dependency_defaults() || $changed;
 	$changed = kontrol_id_ensure_group() || $changed;
@@ -4016,12 +4567,15 @@ function kontrol_id_resync($sync = true, $force_engine_restart = false) {
 	$changed = kontrol_id_remove_legacy_e2guardian_menu() || $changed;
 	$changed = kontrol_id_remove_legacy_e2guardian_service() || $changed;
 	kontrol_id_ensure_storage();
+	kontrol_id_station_configure_metadata();
 	kontrol_id_write_pki();
 	kontrol_id_write_helper_config();
 	kontrol_id_write_domain_config();
 	kontrol_id_policy_schedule();
 	$settings = kontrol_id_get_settings();
 	$previous_engine = config_get_path('installedpackages/e2guardian/config/0', array());
+	kontrol_id_iot_write(kontrol_id_iot_active($settings));
+	kontrol_id_access_configure();
 	if (!is_array($previous_engine)) {
 		$previous_engine = array();
 	}
@@ -4054,9 +4608,12 @@ function kontrol_id_resync($sync = true, $force_engine_restart = false) {
 	if (!is_array($current_plugins)) {
 		$current_plugins = array();
 	}
+	$current_engine = config_get_path('installedpackages/e2guardian/config/0', array());
+	$mobile_changed = ($current_engine['kid_mobile_ip'] ?? '') !== ($previous_engine['kid_mobile_ip'] ?? '') ||
+		(string)($current_engine['kid_mobile_port'] ?? '') !== (string)($previous_engine['kid_mobile_port'] ?? '');
 	$current_identity_config = is_file(KONTROL_ID_ENGINE_IDENTITY_CONF) ?
 		(string)@file_get_contents(KONTROL_ID_ENGINE_IDENTITY_CONF) : '';
-	$structural_restart =
+	$structural_restart = $mobile_changed ||
 		((int)($previous_engine['filterports'] ?? 3128) !==
 			(int)($settings['http_proxy_port'] ?? 3128)) ||
 		((int)($previous_engine['ssl_proxy_port'] ?? 3129) !==
@@ -4120,6 +4677,9 @@ function kontrol_id_resync($sync = true, $force_engine_restart = false) {
 		if ($stack_enabled) {
 			$listener_ok = kontrol_id_wait_for_listener(
 				(int)($settings['http_proxy_port'] ?? 3128), 20);
+			if ($listener_ok && !empty($current_engine['kid_mobile_port'])) {
+				$listener_ok = kontrol_id_wait_for_listener((int)$current_engine['kid_mobile_port'], 10);
+			}
 			if ($listener_ok &&
 				($settings['traffic_mode'] ?? 'http_only') === 'http_https') {
 				$listener_ok = kontrol_id_wait_for_listener(
@@ -4132,7 +4692,11 @@ function kontrol_id_resync($sync = true, $force_engine_restart = false) {
 			$failed_https = (int)($settings['https_intercept_port'] ?? 3129);
 			$settings['http_proxy_port'] = (string)($previous_engine['filterports'] ?? '3128');
 			$settings['https_intercept_port'] = (string)($previous_engine['ssl_proxy_port'] ?? '3129');
+			$settings['mobile_listener'] = empty($previous_engine['kid_mobile_port']) ? 'off' : 'on';
+			$settings['mobile_port'] = (string)(($previous_engine['kid_mobile_port'] ?? '') ?: 3130);
+			$settings['mobile_interface'] = $previous_engine['kid_mobile_interface'] ?? 'lan';
 			kontrol_id_set_settings($settings);
+			kontrol_id_apply_standalone_engine($stack_enabled);
 			config_set_path('installedpackages/e2guardian/config/0', $previous_engine);
 			write_config('Kontrol-ID listener change rolled back after the engine failed to bind.');
 			if (function_exists('config_read_file')) {
@@ -4164,8 +4728,9 @@ function kontrol_id_resync($sync = true, $force_engine_restart = false) {
 	if ($sync) {
 		kontrol_id_sync_on_changes();
 	}
-	if (!empty($portal_certificate['restart_webgui'])) {
-		log_error('[Kontrol-ID] Restarting the WebGUI to activate the portal certificate.');
+	kontrol_id_mobile_apply_pac();
+	if (!empty($portal_certificate['restart_webgui']) || $mobile_changed) {
+		syslog(LOG_INFO, '[Kontrol-ID] Applying the portal or PAC web server configuration.');
 		send_event('service restart webgui');
 	}
 }
@@ -4266,8 +4831,13 @@ function kontrol_id_post_upgrade_domain_health() {
 }
 
 function kontrol_id_deinstall() {
+	@unlink(KONTROL_ID_MOBILE_PAC);
 	try {
 		$settings = kontrol_id_get_settings();
+		$settings['access_enable'] = '';
+		$settings['access_manage_dhcp'] = '';
+		kontrol_id_set_settings($settings);
+		kontrol_id_access_configure();
 		$settings['wpad_enable'] = '';
 		$settings['wpad_manage_dhcp'] = '';
 		$settings['wpad_manage_dns'] = '';
@@ -4384,7 +4954,7 @@ function kontrol_id_do_xmlrpc_sync($target, $timeout) {
 			'e2guardian_auth_snapshot_taken', 'e2g_proxy_basic_added',
 			'enrollment_token_hash', 'enrollment_token_expires', 'enrollment_token_uses',
 			'portal_cert_ref', 'previous_webgui_cert_ref',
-			'wpad_file_owned', 'wpad_dhcp_ownership', 'wpad_dns_ownership'
+			'wpad_file_owned', 'wpad_dhcp_ownership', 'wpad_dns_ownership', 'access_dhcp_ownership'
 		) as $local_field) {
 			unset($kontrolid['config'][0][$local_field]);
 		}
@@ -4401,7 +4971,8 @@ function kontrol_id_do_xmlrpc_sync($target, $timeout) {
 	$sync_payload = base64_encode(json_encode(array(
 		'settings' => $kontrolid['config'][0] ?? array(),
 		'sync' => config_get_path('installedpackages/kontrolidsync', array()),
-		'policy' => $policy
+		'policy' => $policy,
+		'stations' => config_get_path('installedpackages/kontrolidstations', array())
 	)));
 	$settings = kontrol_id_get_settings();
 	$pki = array(
@@ -4419,11 +4990,12 @@ function kontrol_id_do_xmlrpc_sync($target, $timeout) {
 		"\$kid_sync = json_decode(base64_decode('{$sync_payload}'), true);\n" .
 		"\$kid_local = kontrol_id_get_settings();\n" .
 		"\$kid_incoming = \$kid_sync['settings'];\n" .
-		"foreach (array('previous_squid_auth_method', 'previous_squid_auth_config', 'previous_squid_config', 'previous_e2guardian_config', 'previous_e2guardian_auth_plugin', 'e2guardian_auth_snapshot_taken', 'e2g_proxy_basic_added', 'enrollment_token_hash', 'enrollment_token_expires', 'enrollment_token_uses', 'portal_cert_ref', 'previous_webgui_cert_ref', 'wpad_file_owned', 'wpad_dhcp_ownership', 'wpad_dns_ownership') as \$kid_local_field) {\n" .
+		"foreach (array('previous_squid_auth_method', 'previous_squid_auth_config', 'previous_squid_config', 'previous_e2guardian_config', 'previous_e2guardian_auth_plugin', 'e2guardian_auth_snapshot_taken', 'e2g_proxy_basic_added', 'enrollment_token_hash', 'enrollment_token_expires', 'enrollment_token_uses', 'portal_cert_ref', 'previous_webgui_cert_ref', 'wpad_file_owned', 'wpad_dhcp_ownership', 'wpad_dns_ownership', 'access_dhcp_ownership') as \$kid_local_field) {\n" .
 		"  if (array_key_exists(\$kid_local_field, \$kid_local)) { \$kid_incoming[\$kid_local_field] = \$kid_local[\$kid_local_field]; }\n" .
 		"}\n" .
 		"config_set_path('installedpackages/kontrolid/config/0', array_merge(kontrol_id_defaults(), \$kid_incoming));\n" .
 		"config_set_path('installedpackages/kontrolidsync', \$kid_sync['sync']);\n" .
+		"config_set_path('installedpackages/kontrolidstations', \$kid_sync['stations'] ?? array());\n" .
 		"foreach ((\$kid_sync['policy'] ?? array()) as \$kid_section => \$kid_policy) {\n" .
 		"  config_set_path('installedpackages/' . \$kid_section, \$kid_policy);\n" .
 		"}\n" .

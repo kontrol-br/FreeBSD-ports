@@ -145,7 +145,7 @@ if (!empty($savemsg)) {
 			<code>HTTP/<?=htmlspecialchars($domain['fqdn'] ?: 'proxy.example.corp')?></code> service principal.
 			The password is sent only to <code>kinit</code> over a private pipe, is never placed on a command line,
 			and is not stored in the Kontrol configuration.</p>
-		<div class="alert alert-info">Configure DNS and NTP first. Save the Proxy FQDN, domain, controller and NetBIOS name on the General tab before joining.</div>
+		<div class="alert alert-info">Configure DNS and NTP first. Save the Proxy FQDN, domain, controller and NetBIOS name in <a href="/pkg_edit.php?xml=kontrol_id.xml&amp;id=0&amp;kid_domain_setup=1#ad_domain">General domain settings</a> before joining.</div>
 		<form method="post" class="form-horizontal" autocomplete="off"><fieldset<?=$join_disabled?>>
 			<div class="form-group">
 				<label class="col-sm-3 control-label" for="join_username">Delegated account</label>

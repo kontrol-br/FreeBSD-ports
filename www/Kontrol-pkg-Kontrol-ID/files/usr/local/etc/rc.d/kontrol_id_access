@@ -1,0 +1,18 @@
+#!/bin/sh
+# PROVIDE: kontrol_id_access
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=kontrol_id_access
+rcvar=kontrol_id_access_enable
+pidfile=/var/run/kontrol-id-access.supervisor.pid
+command=/usr/sbin/daemon
+command_args="-f -r -R 2 -P ${pidfile} -p /var/run/kontrol-id-access.pid /usr/local/bin/php -q /usr/local/libexec/kontrol-id-access.php"
+start_precmd=kontrol_id_access_prestart
+kontrol_id_access_prestart() {
+	/usr/local/bin/php -r '$r=json_decode(@file_get_contents("/var/etc/kontrol-id/access-runtime.json"),true);exit(empty($r["enabled"])?1:0);' || return 1
+	install -d -o root -g wheel -m 700 /var/db/kontrol-id-access
+}
+load_rc_config $name
+: ${kontrol_id_access_enable:=YES}
+run_rc_command "$1"

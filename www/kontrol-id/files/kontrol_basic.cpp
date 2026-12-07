@@ -12,6 +12,7 @@
 #include "../NaughtyFilter.hpp"
 #include "../OptionContainer.hpp"
 #include "../StoryBoard.hpp"
+#include "kontrol_basic_credentials.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -331,7 +332,7 @@ int kontrol_basic_instance::identify(Socket &peercon, Socket &proxycon,
     if (!is_basic(header))
         return -1;
 
-    const std::string credentials = header.getAuthData();
+    const std::string credentials = decode_basic_credentials(header.getRawAuthData());
     const std::string::size_type separator = credentials.find(':');
     if (separator == std::string::npos || separator == 0 ||
         separator > 255 || credentials.size() - separator - 1 > 4096) {

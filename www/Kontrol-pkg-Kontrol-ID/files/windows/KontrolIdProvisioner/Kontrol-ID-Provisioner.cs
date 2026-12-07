@@ -23,9 +23,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("Kontrol")]
 [assembly: AssemblyProduct("Kontrol-ID Provisioner")]
 [assembly: AssemblyCopyright("Copyright © 2016-2026 Kontrol Tecnologia EPP")]
-[assembly: AssemblyVersion("0.5.0.51")]
-[assembly: AssemblyFileVersion("0.5.0.51")]
-[assembly: AssemblyInformationalVersion("0.5.0_51")]
+[assembly: AssemblyVersion("0.5.0.98")]
+[assembly: AssemblyFileVersion("0.5.0.98")]
+[assembly: AssemblyInformationalVersion("0.5.0.98")]
 
 namespace Kontrol.Identity.Provisioner
 {
@@ -40,14 +40,16 @@ namespace Kontrol.Identity.Provisioner
         }
     }
 
-    internal sealed class ProvisionerForm : Form
+    internal sealed partial class ProvisionerForm : Form
     {
         private readonly TextBox appliance = new TextBox();
         private readonly TextBox username = new TextBox();
         private readonly TextBox password = new TextBox();
+        private readonly TextBox stationId = new TextBox();
+        private readonly TextBox stationComment = new TextBox();
         private readonly TextBox log = new TextBox();
-        private readonly Button install = new Button();
-        private readonly Button remove = new Button();
+        private readonly Button install = new ActionButton(true);
+        private readonly Button remove = new ActionButton(false);
         private readonly Label packageStatus = new Label();
         private readonly Label stationStatus = new Label();
         private bool busy;
@@ -62,127 +64,13 @@ namespace Kontrol.Identity.Provisioner
                 if (appIcon != null)
                     Icon = (System.Drawing.Icon)appIcon.Clone();
             }
-            StartPosition = FormStartPosition.CenterScreen;
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(450, 398);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            Font = new Font("Segoe UI", 9F);
-            BackColor = Color.FromArgb(245, 247, 249);
-
-            var header = new Panel {
-                Location = new Point(0, 0),
-                Size = new Size(450, 60),
-                BackColor = Color.FromArgb(49, 47, 48),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-            };
-            var logo = new PictureBox {
-                Location = new Point(14, 12),
-                Size = new Size(120, 35),
-                SizeMode = PictureBoxSizeMode.Zoom,
-                BackColor = Color.Transparent,
-                Image = LoadLogo()
-            };
-            var product = new Label {
-                Text = "KONTROL-ID PROVISIONER",
-                Font = new Font("Segoe UI Semibold", 10F),
-                ForeColor = Color.White,
-                AutoSize = true,
-                Location = new Point(150, 11)
-            };
-            var subtitle = new Label {
-                Text = "Configuração segura da estação Windows",
-                ForeColor = Color.FromArgb(205, 213, 220),
-                AutoSize = true,
-                Location = new Point(151, 33)
-            };
-            header.Controls.Add(logo);
-            header.Controls.Add(product);
-            header.Controls.Add(subtitle);
-            Controls.Add(header);
-
-            var applianceLabel = new Label {
-                Text = "Endereço HTTPS do Kontrol",
-                AutoSize = true,
-                Location = new Point(20, 68)
-            };
-            appliance.Location = new Point(20, 87);
-            appliance.Size = new Size(410, 23);
-            appliance.BackColor = Color.White;
+            InitializeAppearance();
             appliance.Text = packageConfiguration == null ? "https://" : packageConfiguration.ApplianceUrl;
             appliance.TextChanged += (s, e) => UpdateActionState();
-            packageStatus.Location = new Point(20, 115);
-            packageStatus.Size = new Size(410, 34);
-            packageStatus.ForeColor = Color.FromArgb(110, 83, 0);
-            packageStatus.Text = packageConfiguration == null
-                ? "Configuração de confiança ausente. Baixe este Provisioner na GUI do Kontrol-ID."
-                : "CA pública incorporada. A autorização será concluída diretamente pela API segura.";
-            Controls.Add(applianceLabel);
-            Controls.Add(appliance);
-            Controls.Add(packageStatus);
-
-            var usernameLabel = new Label {
-                Text = "Administrador do Kontrol",
-                AutoSize = true,
-                Location = new Point(20, 151)
-            };
-            username.Location = new Point(20, 170);
-            username.Size = new Size(198, 23);
             username.TextChanged += (s, e) => UpdateActionState();
-            var passwordLabel = new Label {
-                Text = "Senha",
-                AutoSize = true,
-                Location = new Point(232, 151)
-            };
-            password.Location = new Point(232, 170);
-            password.Size = new Size(198, 23);
-            password.UseSystemPasswordChar = true;
             password.TextChanged += (s, e) => UpdateActionState();
-            Controls.Add(usernameLabel);
-            Controls.Add(username);
-            Controls.Add(passwordLabel);
-            Controls.Add(password);
-
-            install.Text = "Autorizar e configurar";
-            install.Location = new Point(20, 205);
-            install.Size = new Size(198, 34);
-            install.BackColor = Color.FromArgb(23, 105, 170);
-            install.ForeColor = Color.White;
-            install.FlatStyle = FlatStyle.Flat;
-            install.FlatAppearance.BorderSize = 0;
             install.Click += async (s, e) => await InstallAsync();
-            Controls.Add(install);
-
-            remove.Text = "Remover configuração";
-            remove.Location = new Point(232, 205);
-            remove.Size = new Size(198, 34);
-            remove.FlatStyle = FlatStyle.Flat;
             remove.Click += async (s, e) => await RemoveAsync();
-            Controls.Add(remove);
-
-            log.Location = new Point(20, 249);
-            log.Size = new Size(410, 74);
-            log.Multiline = true;
-            log.ReadOnly = true;
-            log.ScrollBars = ScrollBars.Vertical;
-            log.BackColor = Color.White;
-            log.Font = new Font("Consolas", 8.25F);
-            Controls.Add(log);
-
-            stationStatus.Location = new Point(20, 329);
-            stationStatus.Size = new Size(410, 19);
-            stationStatus.Font = new Font("Segoe UI Semibold", 8.5F);
-            Controls.Add(stationStatus);
-
-            var footer = new Label {
-                Text = "2016–" + DateTime.Now.Year + " - Copyright - Kontrol Tecnologia EPP - Powered by KONTROL.",
-                ForeColor = Color.FromArgb(105, 115, 124),
-                Font = new Font("Segoe UI", 6.75F),
-                TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(10, 370),
-                Size = new Size(430, 18)
-            };
-            Controls.Add(footer);
 
             RefreshStationState();
 
@@ -287,10 +175,12 @@ namespace Kontrol.Identity.Provisioner
                 string configuredAppliance = key == null ? "" : Convert.ToString(key.GetValue("Appliance", ""));
                 if (!String.IsNullOrWhiteSpace(configuredAppliance))
                     appliance.Text = configuredAppliance;
+                stationId.Text = key == null ? "" : Convert.ToString(key.GetValue("RegisteredId", ""));
+                stationComment.Text = key == null ? "" : Convert.ToString(key.GetValue("StationComment", ""));
                 stationStatus.Text = stationConfigured
                     ? "● Estação configurada" + (String.IsNullOrWhiteSpace(configuredAppliance) ? "" : " para " + configuredAppliance)
                     : "○ Estação ainda não configurada";
-                stationStatus.ForeColor = stationConfigured ? Color.FromArgb(28, 113, 62) : Color.FromArgb(105, 115, 124);
+                stationStatus.ForeColor = stationConfigured && !SystemInformation.HighContrast ? Color.FromArgb(28, 113, 62) : Muted;
             }
             UpdateActionState();
         }
@@ -308,6 +198,8 @@ namespace Kontrol.Identity.Provisioner
             install.Enabled = !busy && packageConfiguration != null && ApplianceReady() &&
                 !String.IsNullOrWhiteSpace(username.Text) && password.TextLength > 0;
             remove.Enabled = !busy && stationConfigured;
+            stationId.Enabled = !busy;
+            stationComment.Enabled = !busy;
             UseWaitCursor = busy;
         }
 
@@ -318,6 +210,16 @@ namespace Kontrol.Identity.Provisioner
 
         private async Task InstallAsync()
         {
+            string registeredIdentity = stationId.Text.Trim().ToLowerInvariant();
+            string stationDescription = stationComment.Text.Trim();
+            if ((registeredIdentity.Length > 0 &&
+                (!System.Text.RegularExpressions.Regex.IsMatch(registeredIdentity, "^[a-z0-9][a-z0-9._-]{0,63}$") ||
+                registeredIdentity == "unknown" || registeredIdentity == "anonymous")) ||
+                stationDescription.Any(c => Char.IsControl(c) || c == '\u2028' || c == '\u2029')) {
+                MessageBox.Show("Informe um ID com letras sem acento, números, ponto, hífen ou sublinhado e um comentário de uma linha.",
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             Uri baseUri;
             if (!Uri.TryCreate(appliance.Text.Trim(), UriKind.Absolute, out baseUri) ||
                 !String.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) {
@@ -339,13 +241,14 @@ namespace Kontrol.Identity.Provisioner
                 var trustCa = new X509Certificate2(Encoding.ASCII.GetBytes(packageConfiguration.CaPem));
                 AddCertificate(StoreName.Root, trustCa);
                 ApiAuthorization authorization = await Task.Run(() =>
-                    AuthorizeByApi(baseUri, administrator, administratorPassword, trustCa.Thumbprint));
+                    AuthorizeByApi(baseUri, administrator, administratorPassword, trustCa.Thumbprint,
+                        registeredIdentity, stationDescription));
                 administratorPassword = null;
                 await Task.Run(() => Provision(baseUri, authorization.Code, authorization.Verifier,
-                    trustCa.Thumbprint, authorization.ServerFingerprint));
+                    trustCa.Thumbprint, authorization.ServerFingerprint, registeredIdentity, stationDescription));
                 RefreshStationState();
                 packageStatus.Text = "Autorização consumida com segurança. Nenhum manifesto ou credencial foi salvo no disco.";
-                packageStatus.ForeColor = Color.FromArgb(28, 113, 62);
+                packageStatus.ForeColor = SystemInformation.HighContrast ? Muted : Color.FromArgb(28, 113, 62);
                 Append("Concluído. A estação está pronta para identificação automática.");
                 MessageBox.Show("A configuração do Kontrol-ID foi concluída.", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -398,7 +301,7 @@ namespace Kontrol.Identity.Provisioner
         }
 
         private ApiAuthorization AuthorizeByApi(Uri baseUri, string administrator,
-            string administratorPassword, string trustCaThumbprint)
+            string administratorPassword, string trustCaThumbprint, string registeredIdentity, string stationDescription)
         {
             string hostname = Environment.MachineName.ToLowerInvariant();
             string fqdn = GetFqdn().ToLowerInvariant();
@@ -408,16 +311,22 @@ namespace Kontrol.Identity.Provisioner
                 challenge = Base64Url(sha.ComputeHash(Encoding.ASCII.GetBytes(verifier)));
             Append("Autenticando o administrador pela API protegida pela CA incorporada...");
             var serializer = new JavaScriptSerializer { MaxJsonLength = 32768 };
-            string requestBody = serializer.Serialize(new Dictionary<string, object> {
+            var authorizationRequest = new Dictionary<string, object> {
                 { "username", administrator }, { "password", administratorPassword },
-                { "hostname", hostname }, { "fqdn", fqdn }, { "codeChallenge", challenge }
-            });
+                { "hostname", hostname }, { "fqdn", fqdn }, { "codeChallenge", challenge },
+                { "registeredId", registeredIdentity }, { "stationComment", stationDescription }
+            };
+            AddRenewalProof(authorizationRequest, hostname, fqdn, registeredIdentity, stationDescription, challenge);
+            string requestBody = serializer.Serialize(authorizationRequest);
             Uri endpoint = new Uri(baseUri.ToString().TrimEnd('/') + "/kontrol_id_api_authorize.php");
             string responseBody = PostTrustedJson(endpoint, requestBody, trustCaThumbprint);
             requestBody = null;
             var response = serializer.Deserialize<Dictionary<string, object>>(responseBody);
             if (!response.ContainsKey("ok") || !(response["ok"] is bool) || !(bool)response["ok"])
                 throw new InvalidOperationException("Usuário ou senha inválidos.");
+            if (GetString(response, "registeredId", "") != registeredIdentity ||
+                GetString(response, "stationComment", "") != stationDescription)
+                throw new InvalidOperationException("O Kontrol não confirmou o ID e o comentário. Atualize o pacote Kontrol-ID antes de configurar a estação.");
             string code = GetRequiredString(response, "authorizationCode");
             string fingerprint = NormalizeThumbprint(GetRequiredString(response, "serverCertificateSha256"));
             if (!System.Text.RegularExpressions.Regex.IsMatch(code, "^[A-Za-z0-9_-]{43}$") ||
@@ -443,6 +352,40 @@ namespace Kontrol.Identity.Provisioner
             return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         }
 
+        private static void AddRenewalProof(Dictionary<string, object> request, string hostname, string fqdn,
+            string registeredIdentity, string stationDescription, string challenge)
+        {
+            string thumbprint = "";
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Kontrol\Kontrol-ID")) {
+                if (key != null) thumbprint = Convert.ToString(key.GetValue("ServerCertificateThumbprint", ""));
+            }
+            if (String.IsNullOrWhiteSpace(thumbprint)) return;
+            X509Certificate2 certificate = FindCertificate(StoreName.My, thumbprint, "SHA1");
+            if (certificate == null || !certificate.HasPrivateKey) return;
+            byte[] nonceBytes = new byte[32];
+            byte[] signature = null;
+            try {
+                using (RandomNumberGenerator random = RandomNumberGenerator.Create()) random.GetBytes(nonceBytes);
+                string nonce = Convert.ToBase64String(nonceBytes);
+                long timestamp = UnixNow();
+                string payload = "kontrol-id-renew-v1\n" + hostname + "\n" + fqdn + "\n" + registeredIdentity +
+                    "\n" + stationDescription + "\n" + challenge + "\n" + timestamp + "\n" + nonce;
+                using (RSA privateKey = certificate.GetRSAPrivateKey()) {
+                    if (privateKey == null) throw new InvalidOperationException("A chave privada da estação não é RSA.");
+                    signature = privateKey.SignData(Encoding.UTF8.GetBytes(payload), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                }
+                request["renewalCertificate"] = "-----BEGIN CERTIFICATE-----\n" +
+                    Convert.ToBase64String(certificate.RawData, Base64FormattingOptions.InsertLineBreaks) + "\n-----END CERTIFICATE-----\n";
+                request["renewalSignature"] = Convert.ToBase64String(signature);
+                request["renewalTimestamp"] = timestamp;
+                request["renewalNonce"] = nonce;
+            } finally {
+                Array.Clear(nonceBytes, 0, nonceBytes.Length);
+                if (signature != null) Array.Clear(signature, 0, signature.Length);
+                certificate.Dispose();
+            }
+        }
+
         private void Append(string message)
         {
             if (InvokeRequired) {
@@ -453,7 +396,7 @@ namespace Kontrol.Identity.Provisioner
         }
 
         private void Provision(Uri baseUri, string authorizationCode, string codeVerifier,
-            string trustCaThumbprint, string serverFingerprint)
+            string trustCaThumbprint, string serverFingerprint, string registeredIdentity, string stationDescription)
         {
             string host = Environment.MachineName.ToLowerInvariant();
             string fqdn = GetFqdn().ToLowerInvariant();
@@ -482,7 +425,8 @@ namespace Kontrol.Identity.Provisioner
                 var serializer = new JavaScriptSerializer { MaxJsonLength = 131072 };
                 string requestBody = serializer.Serialize(new Dictionary<string, object> {
                     { "authorizationCode", authorizationCode }, { "codeVerifier", codeVerifier },
-                    { "hostname", host }, { "fqdn", fqdn }, { "csr", csr }
+                    { "hostname", host }, { "fqdn", fqdn }, { "csr", csr },
+                    { "registeredId", registeredIdentity }, { "stationComment", stationDescription }
                 });
                 Uri endpoint = new Uri(baseUri.ToString().TrimEnd('/') + "/kontrol_id_enrollment.php");
                 string responseBody = PostTrustedJson(endpoint, requestBody, trustCaThumbprint);
@@ -490,6 +434,9 @@ namespace Kontrol.Identity.Provisioner
                 if (!response.ContainsKey("ok") || !(response["ok"] is bool) || !(bool)response["ok"]) {
                     throw new InvalidOperationException(GetString(response, "error", "O Kontrol recusou a inscrição."));
                 }
+                if (GetString(response, "registeredId", "") != registeredIdentity ||
+                    GetString(response, "stationComment", "") != stationDescription)
+                    throw new InvalidOperationException("O Kontrol retornou dados de identificação diferentes dos autorizados.");
 
                 string caPem = GetRequiredString(response, "caPem");
                 string serverPem = GetRequiredString(response, "serverCertificatePem");
@@ -528,6 +475,8 @@ namespace Kontrol.Identity.Provisioner
                     key.SetValue("Appliance", baseUri.GetLeftPart(UriPartial.Authority), RegistryValueKind.String);
                     key.SetValue("WebGuiFingerprint", serverFingerprint, RegistryValueKind.String);
                     key.SetValue("TrustCaThumbprint", trustCaThumbprint, RegistryValueKind.String);
+                    key.SetValue("RegisteredId", GetString(response, "registeredId", ""), RegistryValueKind.String);
+                    key.SetValue("StationComment", GetString(response, "stationComment", ""), RegistryValueKind.String);
                 }
 
                 Append("Criando conta técnica aleatória e aplicando restrições de logon...");
@@ -752,6 +701,10 @@ namespace Kontrol.Identity.Provisioner
                             string responseText = reader.ReadToEnd();
                             if (response.StatusCode == HttpStatusCode.Unauthorized)
                                 throw new InvalidOperationException("Usuário ou senha inválidos.");
+                            if (response.StatusCode == HttpStatusCode.Conflict) {
+                                var conflict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(responseText);
+                                throw new InvalidOperationException(GetString(conflict, "error", "Este ID já está em uso por outra estação."));
+                            }
                             throw new InvalidOperationException("Kontrol respondeu HTTP " +
                                 (int)response.StatusCode + ": " + responseText);
                         }

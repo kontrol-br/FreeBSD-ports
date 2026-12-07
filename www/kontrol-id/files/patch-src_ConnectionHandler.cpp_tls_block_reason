@@ -1,0 +1,76 @@
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -2879,6 +2879,29 @@
+     HTTPHeader *docheader = checkme.response_header;
+     bool justLog = false;
+ 
++    // A failure to deliver an HTTPS block page is secondary to the policy
++    // decision. Keep its category and message number in the access record.
++    auto fail_client_tls = [&](int message) {
++        const std::string diagnostic = o.language_list.getTranslation(message);
++        if (checkme.isBlocked && checkme.isItNaughty) {
++            if (checkme.whatIsNaughtyLog.empty()) {
++                checkme.whatIsNaughtyLog = checkme.whatIsNaughty;
++            }
++            if (checkme.whatIsNaughtyLog.empty()) {
++                checkme.whatIsNaughtyLog = diagnostic;
++            } else {
++                checkme.whatIsNaughtyLog += " (" + diagnostic + ")";
++            }
++        } else {
++            checkme.isItNaughty = true;
++            checkme.message_no = message;
++            checkme.whatIsNaughty = diagnostic;
++            checkme.whatIsNaughtyLog = diagnostic;
++            checkme.whatIsNaughtyCategories = o.language_list.getTranslation(70);
++        }
++        justLog = true;
++    };
++
+ //  CA intialisation now Moved into OptionContainer so now done once on start-up
+ //  instead of on every request
+ 
+@@ -2912,21 +2935,9 @@
+ 
+ //check that the generated cert is not null and fillin checkme if it is
+         if (cert == NULL) {
+-            checkme.isItNaughty = true;
+-//checkme.whatIsNaughty = "Failed to get ssl certificate";
+-            checkme.message_no = 151;
+-            checkme.whatIsNaughty = o.language_list.getTranslation(151);
+-            checkme.whatIsNaughtyLog = checkme.whatIsNaughty;
+-            checkme.whatIsNaughtyCategories = o.language_list.getTranslation(70);
+-            justLog = true;
++            fail_client_tls(151);
+         } else if (pkey == NULL) {
+-            checkme.isItNaughty = true;
+-//checkme.whatIsNaughty = "Failed to load ssl private key";
+-            checkme.message_no = 153;
+-            checkme.whatIsNaughty = o.language_list.getTranslation(153);
+-            checkme.whatIsNaughtyLog = checkme.whatIsNaughty;
+-            checkme.whatIsNaughtyCategories = o.language_list.getTranslation(70);
+-            justLog = true;
++            fail_client_tls(153);
+             X509_free(cert);
+             cert = NULL;
+         }
+@@ -2954,17 +2965,11 @@
+             }
+         }
+ 
+-        if (peerconn.startSslServer(cert, pkey, o.set_cipher_list) < 0) {
++        if (!justLog && peerconn.startSslServer(cert, pkey, o.set_cipher_list) < 0) {
+ //make sure the ssl stuff is shutdown properly so we display the old ssl blockpage
+             peerconn.stopSsl();
+ 
+-            checkme.isItNaughty = true;
+-//checkme.whatIsNaughty = "Failed to negotiate ssl connection to client";
+-            checkme.message_no = 154;
+-            checkme.whatIsNaughty = o.language_list.getTranslation(154);
+-            checkme.whatIsNaughtyLog = checkme.whatIsNaughty;
+-            checkme.whatIsNaughtyCategories = o.language_list.getTranslation(70);
+-            justLog = true;
++            fail_client_tls(154);
+             if(cert != NULL) {
+                 X509_free(cert);
+                 cert = NULL;

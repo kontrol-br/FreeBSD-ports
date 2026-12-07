@@ -6,6 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot 'Kontrol-ID-Provisioner.cs'
+$appearance = Join-Path $PSScriptRoot 'ProvisionerAppearance.cs'
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
 $icon = Join-Path $PSScriptRoot 'Kontrol-ID.ico'
 $logo = Join-Path $PSScriptRoot 'Kontrol-Logo.png'
@@ -23,7 +24,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
     $logoResource `
     /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll `
     /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll `
-    /out:$output $source
+    /out:$output $source $appearance
 if ($LASTEXITCODE -ne 0) {
     throw "C# compilation failed with exit code $LASTEXITCODE."
 }
@@ -74,4 +75,7 @@ if (-not [string]::IsNullOrWhiteSpace($CodeSigningThumbprint)) {
 } else {
     Write-Warning 'Built without Authenticode. Windows SmartScreen will show an unknown publisher until a trusted code-signing certificate is configured.'
 }
-Write-Host "Built $output"
+$fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($output).FileVersion
+$fileHash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText("$output.version", "$fileVersion $fileHash`n", [Text.Encoding]::ASCII)
+Write-Host "Built $output ($fileVersion)"

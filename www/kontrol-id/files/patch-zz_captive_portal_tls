@@ -1,0 +1,85 @@
+--- src/Auth.hpp.orig
++++ src/Auth.hpp
+@@ -34,6 +34,9 @@
+ 
+ // redirect the user to a login page
+ #define E2AUTH_REDIRECT 4
++
++// Captive network login: redirect HTTP, refuse TLS tunnels before the handshake.
++#define E2AUTH_CAPTIVE_PORTAL 10
+ 
+ // allow access to http[s] based auth system, but with no persitance
+ #define E2AUTH_OK_NOPERSIST 9
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -1142,6 +1142,12 @@
+                 if (!doAuth(checkme.auth_result, authed, filtergroup, auth_plugin, peerconn, proxysock, header, checkme,
+                             only_ip_auth,
+                             checkme.isconnect)) {
++                    if (checkme.auth_result == E2AUTH_CAPTIVE_PORTAL && checkme.isconnect) {
++                        peerconn.writeString("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n"
++                                             "Cache-Control: no-store\r\nContent-Length: 0\r\n\r\n");
++                        logCaptiveTunnelDenied(checkme);
++                        break;
++                    }
+                     // A login redirect needs TLS termination even when this
+                     // policy group does not inspect HTTPS content.
+                     if ((checkme.auth_result == E2AUTH_REDIRECT) && checkme.isconnect &&
+@@ -1690,6 +1696,17 @@
+     return 0;
+ }
+ 
++
++void ConnectionHandler::logCaptiveTunnelDenied(NaughtyFilter &cm) {
++    cm.filtergroup = filtergroup;
++    cm.isBlocked = cm.isItNaughty = true;
++    cm.blocktype = 0;
++    cm.message_no = cm.log_message_no = 9100;
++    cm.whatIsNaughty = o.language_list.getTranslation(9100);
++    cm.whatIsNaughtyLog = cm.whatIsNaughty;
++    cm.whatIsNaughtyCategories = o.language_list.getTranslation(9101);
++    doLog(clientuser, cm.clientip, cm);
++}
+ 
+ void ConnectionHandler::doLog(std::string &who, std::string &from, NaughtyFilter &cm) {
+     struct timeval theend;
+@@ -3213,7 +3230,7 @@
+                 std::cerr << "Auth plugin did not find a match; querying remaining plugins" << std::endl;
+ #endif
+                 continue;
+-            } else if (rc == E2AUTH_REDIRECT) {
++            } else if (rc == E2AUTH_REDIRECT || rc == E2AUTH_CAPTIVE_PORTAL) {
+ #ifdef E2DEBUG
+                 std::cerr << "Auth plugin told us to redirect client to \"" << clientuser << "\"; not querying remaining plugins" << std::endl;
+ #endif
+@@ -3234,6 +3251,8 @@
+                     // ident plugin told us to redirect to a login page
+                     String writestring("HTTP/1.1 302 Redirect\r\nLocation: ");
+                     writestring += redirect_url;
++                    if (rc == E2AUTH_CAPTIVE_PORTAL)
++                        writestring += "\r\nCache-Control: no-store";
+                     writestring += "\r\n\r\n";
+                     peerconn.writeString(writestring.toCharArray());   // no action on failure
+                     dobreak = true;
+@@ -3717,6 +3736,11 @@
+                     if (!doAuth(checkme.auth_result, authed, filtergroup, auth_plugin,  peerconn, proxysock,  header, checkme, true, true))
+                     {
+ 
++                        if (checkme.auth_result == E2AUTH_CAPTIVE_PORTAL) {
++                            // This socket carries raw TLS. Close without sending HTTP.
++                            logCaptiveTunnelDenied(checkme);
++                            break;
++                        }
+                         // A portal response is independent of group scanning.
+                         if((checkme.auth_result == E2AUTH_REDIRECT) && o.enable_ssl)
+                         {
+--- src/ConnectionHandler.hpp.orig
++++ src/ConnectionHandler.hpp
+@@ -109,6 +109,7 @@
+   //      bool urlmodified = false, bool headermodified = false,
+    //     bool headeradded = false);
+ 
++    void logCaptiveTunnelDenied(NaughtyFilter &cm);
+     void doLog(std::string &who, std::string &from, NaughtyFilter &cm);
+     void doRQLog(std::string &who, std::string &from, NaughtyFilter &cm, std::string &funct);
+ 

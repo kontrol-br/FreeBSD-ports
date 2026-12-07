@@ -39,7 +39,7 @@
 
 namespace {
 
-constexpr const char *kVersion = "0.2.0";
+constexpr const char *kVersion = "0.3.0";
 constexpr const char *kResourceUri =
     "http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/Win32_ComputerSystem";
 
@@ -139,6 +139,7 @@ struct Endpoint {
     std::string hostname;
     std::string connection_name;
     std::string cert_sha256;
+    std::string registered_id;
 };
 
 long long now_seconds() {
@@ -168,6 +169,7 @@ public:
                 "hostname TEXT NOT NULL, fqdn TEXT NOT NULL DEFAULT '', enrolled_at INTEGER NOT NULL, "
                 "last_seen INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0)");
         ensure_endpoint_schema();
+        ensure_endpoint_identity_columns();
         execute("CREATE UNIQUE INDEX IF NOT EXISTS endpoints_current_ip ON endpoints(ip) "
                 "WHERE ip<>'' AND revoked=0");
     }
@@ -207,14 +209,14 @@ public:
 
     std::optional<Endpoint> endpoint(const std::string &ip) {
         sqlite3_stmt *statement = nullptr;
-        prepare("SELECT ip,hostname,CASE WHEN fqdn<>'' THEN fqdn ELSE hostname END,cert_sha256 "
+        prepare("SELECT ip,hostname,CASE WHEN fqdn<>'' THEN fqdn ELSE hostname END,cert_sha256,registered_id "
                 "FROM endpoints "
                 "WHERE ip=?1 AND revoked=0", &statement);
         sqlite3_bind_text(statement, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
         std::optional<Endpoint> result;
         if (sqlite3_step(statement) == SQLITE_ROW) {
             result = Endpoint{column(statement, 0), column(statement, 1),
-                              column(statement, 2), column(statement, 3)};
+                              column(statement, 2), column(statement, 3), column(statement, 4)};
         }
         sqlite3_finalize(statement);
         return result;
@@ -222,13 +224,13 @@ public:
 
     std::optional<Endpoint> endpoint_by_fingerprint(const std::string &fingerprint) {
         sqlite3_stmt *statement = nullptr;
-        prepare("SELECT ip,hostname,CASE WHEN fqdn<>'' THEN fqdn ELSE hostname END,cert_sha256 "
+        prepare("SELECT ip,hostname,CASE WHEN fqdn<>'' THEN fqdn ELSE hostname END,cert_sha256,registered_id "
                 "FROM endpoints WHERE cert_sha256=?1 AND revoked=0 LIMIT 1", &statement);
         sqlite3_bind_text(statement, 1, fingerprint.c_str(), -1, SQLITE_TRANSIENT);
         std::optional<Endpoint> result;
         if (sqlite3_step(statement) == SQLITE_ROW) {
             result = Endpoint{column(statement, 0), column(statement, 1),
-                              column(statement, 2), column(statement, 3)};
+                              column(statement, 2), column(statement, 3), column(statement, 4)};
         }
         sqlite3_finalize(statement);
         return result;
@@ -309,6 +311,31 @@ public:
 
 private:
     sqlite3 *db_{nullptr};
+
+    void ensure_endpoint_identity_columns() {
+        auto columns = [&]() {
+            std::vector<std::string> result;
+            sqlite3_stmt *statement = nullptr;
+            prepare("PRAGMA table_info(endpoints)", &statement);
+            while (sqlite3_step(statement) == SQLITE_ROW) result.push_back(column(statement, 1));
+            sqlite3_finalize(statement);
+            return result;
+        };
+        auto present = columns();
+        if (std::find(present.begin(), present.end(), "registered_id") == present.end() ||
+            std::find(present.begin(), present.end(), "station_comment") == present.end()) {
+            execute("BEGIN IMMEDIATE");
+            try {
+                present = columns(); // Recheck after waiting for another helper.
+                if (std::find(present.begin(), present.end(), "registered_id") == present.end())
+                    execute("ALTER TABLE endpoints ADD COLUMN registered_id TEXT NOT NULL DEFAULT ''");
+                if (std::find(present.begin(), present.end(), "station_comment") == present.end())
+                    execute("ALTER TABLE endpoints ADD COLUMN station_comment TEXT NOT NULL DEFAULT ''");
+                execute("COMMIT");
+            } catch (...) { try { execute("ROLLBACK"); } catch (...) {} throw; }
+        }
+        execute("CREATE UNIQUE INDEX IF NOT EXISTS endpoints_registered_id ON endpoints(registered_id COLLATE NOCASE) WHERE registered_id<>'' AND revoked=0");
+    }
 
     void ensure_endpoint_schema() {
         sqlite3_stmt *statement = nullptr;
@@ -500,6 +527,14 @@ bool valid_hostname(const std::string &hostname) {
     if (hostname.empty() || hostname.size() > 253) return false;
     return std::all_of(hostname.begin(), hostname.end(), [](unsigned char c) {
         return std::isalnum(c) || c == '.' || c == '-';
+    });
+}
+
+bool valid_registered_id(const std::string &id) {
+    if (id.empty() || id.size() > 64 || id == "unknown" || id == "anonymous") return false;
+    auto alnum = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+    return alnum(id.front()) && std::all_of(id.begin(), id.end(), [&](unsigned char c) {
+        return alnum(c) || c == '.' || c == '_' || c == '-';
     });
 }
 
@@ -874,6 +909,7 @@ std::string safe_message(std::string value) {
 struct Request {
     std::string channel;
     std::string ip;
+    bool portal_only = false;
 };
 
 Request parse_request(const std::string &line) {
@@ -881,6 +917,7 @@ Request parse_request(const std::string &line) {
     std::vector<std::string> fields;
     std::string field;
     while (input >> field) fields.push_back(field);
+    if (fields.size() == 2 && fields[0] == "PORTAL") return {"", fields[1], true};
     if (fields.size() >= 2 && std::all_of(fields[0].begin(), fields[0].end(), ::isdigit)) {
         return {fields[0], fields[1]};
     }
@@ -911,6 +948,12 @@ int run_lookup(const Config &config, Database &database, const Request &request)
         return 0;
     }
 
+    if (request.portal_only) {
+        const auto session = database.portal(request.ip, now);
+        if (session) reply(request, session->username, session->source);
+        else reply(request, config.unknown_user, "needs-login");
+        return 0;
+    }
     auto cached = database.cached(request.ip);
     if (cached && cached->expires_at > now) {
         if (cached->username != config.unknown_user) {
@@ -948,8 +991,8 @@ int run_lookup(const Config &config, Database &database, const Request &request)
          * and the network query; concurrent requests may use only a previously
          * verified user, never an IP-derived hostname. */
         if (cached && cached->username != config.unknown_user &&
-            cached->source == "winrm" && cached->stale_until > now) {
-            reply(request, cached->username, "stale-winrm", "Identity refresh in progress");
+            (cached->source == "winrm" || cached->source == "registered-id") && cached->stale_until > now) {
+            reply(request, cached->username, "stale-" + cached->source, "Identity refresh in progress");
             return 0;
         }
         reply(request, config.unknown_user, "lookup-pending", "Identity lookup in progress");
@@ -1003,6 +1046,17 @@ int run_lookup(const Config &config, Database &database, const Request &request)
             syslog(LOG_NOTICE, "Kontrol-ID: rebound enrolled station %s to %s",
                    endpoint->hostname.c_str(), request.ip.c_str());
         }
+    }
+    // A database/IP match alone never grants this identity. Keep the existing
+    // certificate/hostname verification, then cache the administrator's ID in
+    // the normal fast path. No additional network call or per-request query.
+    if (result.endpoint_verified && valid_registered_id(endpoint->registered_id)) {
+        Identity identity{endpoint->registered_id, "registered-id", now + config.positive_ttl,
+                          now + config.positive_ttl + config.stale_ttl};
+        database.store(request.ip, identity, "identified-registered-id", "");
+        database.touch_endpoint(endpoint->cert_sha256, now);
+        reply(request, identity.username, identity.source);
+        return 0;
     }
     if (!result.username.empty()) {
         Identity identity{result.username, "winrm", now + config.positive_ttl,

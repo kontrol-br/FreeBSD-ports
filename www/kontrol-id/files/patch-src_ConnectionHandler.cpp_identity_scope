@@ -1,0 +1,10 @@
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -3780,3 +3780,6 @@
+-            if (fg_trans && !(checkme.isdone || isbanneduser || isbannedip || checkme.isexception)) {
++            // A category exception or monitoring-only group must not undo
++            // an admission denial already made by the authentication plugin.
++            if (fg_trans && !(checkme.isdone || isbanneduser || isbannedip || checkme.isexception ||
++                              checkme.isBlocked || checkme.isItNaughty)) {
+                     fg_trans->StoryB.runFunctEntry(ENT_STORYB_THTTPS_REQUEST,checkme);
+ #ifdef E2DEBUG

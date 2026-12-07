@@ -6,6 +6,7 @@ if(urlin,authexception) setexception
 if(returnset) setgodirect
 ifnot(connect) return true
 if(sitein,nomitm) return setnomitm
+if(useragentin,browser) setautomitm
 ifnot(useragentin,browser) unsetautomitm
 
 function(thttps-pre-authcheck)

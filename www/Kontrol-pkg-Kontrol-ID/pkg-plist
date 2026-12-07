@@ -1,8 +1,22 @@
 libexec/kontrol-identity-helper
 libexec/kontrol-basic-auth
 libexec/kontrol-id-policy-sync.php
+libexec/kontrol-id-access.php
+etc/rc.d/kontrol_id_access
+pkg/kontrol_id_access.inc
+pkg/kontrol_id_iot.inc
+pkg/kontrol_id_mobile.inc
+pkg/kontrol_id_table.inc
+pkg/kontrol_id_directory.inc
+www/kontrol_id_directory.php
+www/kontrol-id/directory.js
+www/kontrol_id_iot.php
+www/kontrol_id_access.php
+www/kontrol_id_capport.php
 etc/rc.d/kontrol_id_winbind
 pkg/kontrol_id.inc
+pkg/kontrol_id_station_identity.inc
+pkg/kontrol-id-ca-linux.py.template
 pkg/kontrol_id.xml
 pkg/kontrol_id_sync.xml
 pkg/kontrol-id-login-base.css
@@ -64,6 +78,7 @@ www/e2gerror.php
 @dir www/kontrol-id
 www/kontrol-id/index.html
 www/kontrol-id/Kontrol-ID-Provisioner.exe
+www/kontrol-id/Kontrol-ID-Provisioner.exe.version
 @dir etc/e2guardian
 etc/e2guardian/squidparent.conf
 @dir www/widgets/widgets

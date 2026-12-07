@@ -52,6 +52,8 @@ if ($certificate === false || !is_array($parsed) || $signature === false ||
 }
 
 $fingerprint = strtoupper(openssl_x509_fingerprint($certificate, 'sha256'));
+kontrol_id_station_change_lock();
+config_read_file(true, false);
 kontrol_id_ensure_storage();
 $db = new SQLite3(KONTROL_ID_DB);
 $db->busyTimeout(1000);
@@ -89,6 +91,7 @@ if ($ip !== '') {
 	$stmt->execute();
 }
 $db->exec('COMMIT');
+kontrol_id_station_save_metadata($db);
 $db->close();
 
 write_config('Kontrol-ID station removed: ' . $hostname . ($ip !== '' ? ' (' . $ip . ')' : ''));

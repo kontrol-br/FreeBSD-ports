@@ -2,6 +2,7 @@
 
 require_once('guiconfig.inc');
 require_once('/usr/local/pkg/kontrol_id.inc');
+require_once('/usr/local/pkg/kontrol_id_table.inc');
 
 $pgtitle = array('Services', 'Kontrol-ID', 'Status and Enrollment');
 $savemsg = '';
@@ -29,6 +30,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 			$savemsg = 'Secure provisioning could not be prepared: ' . $exception->getMessage();
 		}
 	} elseif (isset($_POST['revoke_endpoint']) && preg_match('/^[A-Fa-f0-9]{64}$/D', $_POST['revoke_endpoint'])) {
+		kontrol_id_station_change_lock();
+		config_read_file(true, false);
 		$db = new SQLite3(KONTROL_ID_DB);
 		$stmt = $db->prepare('SELECT ip,hostname FROM endpoints WHERE cert_sha256=:fingerprint LIMIT 1');
 		$stmt->bindValue(':fingerprint', strtoupper($_POST['revoke_endpoint']), SQLITE3_TEXT);
@@ -52,17 +55,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 			$stmt->execute();
 		}
 		$db->exec('COMMIT');
+		kontrol_id_station_save_metadata($db);
 		$db->close();
 		write_config('Kontrol-ID station removed by administrator: ' .
 			($endpoint_name !== '' ? $endpoint_name : strtoupper($_POST['revoke_endpoint'])));
 		$savemsg = 'Station removed.';
 	} elseif (isset($_POST['revoke_session']) && filter_var($_POST['revoke_session'], FILTER_VALIDATE_IP)) {
-		$db = new SQLite3(KONTROL_ID_DB);
-		$stmt = $db->prepare('UPDATE portal_sessions SET revoked=1 WHERE ip=:ip');
-		$stmt->bindValue(':ip', $_POST['revoke_session'], SQLITE3_TEXT);
-		$stmt->execute();
-		$db->close();
-		$savemsg = 'Portal session revoked.';
+		try {
+			$db = new SQLite3(KONTROL_ID_DB);
+			$revoked = kontrol_id_portal_revoke_session($db, $_POST['revoke_session'], $_POST['session_version'] ?? '');
+			$saveerror = !$revoked;
+			$savemsg = $revoked ? 'Portal session revoked.' : 'The session expired or changed. Refresh and try again.';
+		} catch (Throwable $e) {
+			$saveerror = true;
+			$savemsg = 'Could not confirm portal session revocation. Check the access controller and refresh.';
+			syslog(LOG_ERR, '[Kontrol-ID portal] Revocation failed: ' . $e->getMessage());
+		} finally {
+			if (isset($db)) { $db->close(); }
+		}
 	}
 }
 
@@ -85,9 +95,12 @@ $session_summary = $session_summary_result ? $session_summary_result->fetchArray
 $rows = array();
 $row_count = 0;
 if ($view === 'stations') {
+	$listing = new KontrolIdTable(['registered_id'=>'Registered ID','station_comment'=>'Comment','ip'=>'IP',
+		'hostname'=>'Hostname','fqdn'=>'FQDN','enrolled_at'=>'Enrolled','last_seen'=>'Last Seen'],
+		$_GET, ['view'=>$view,'q'=>$search], 'hostname');
 	$where = ' WHERE revoked=0';
 	if ($search !== '') {
-		$where .= ' AND (ip LIKE :search OR hostname LIKE :search OR fqdn LIKE :search)';
+		$where .= ' AND (ip LIKE :search OR hostname LIKE :search OR fqdn LIKE :search OR registered_id LIKE :search OR station_comment LIKE :search)';
 	}
 	$count_stmt = $db->prepare('SELECT COUNT(*) FROM endpoints' . $where);
 	if ($search !== '') {
@@ -99,8 +112,8 @@ if ($view === 'stations') {
 	$max_page = max(1, (int)ceil($row_count / $page_size));
 	$page = min($page, $max_page);
 	$stmt = $db->prepare(
-		'SELECT cert_sha256,ip,hostname,fqdn,enrolled_at,last_seen FROM endpoints' . $where .
-		' ORDER BY hostname,ip LIMIT :limit OFFSET :offset'
+		'SELECT cert_sha256,ip,hostname,fqdn,enrolled_at,last_seen,registered_id,station_comment FROM endpoints' . $where .
+		' ORDER BY ' . $listing->stationOrder($db) . ' LIMIT :limit OFFSET :offset'
 	);
 	if ($search !== '') {
 		$stmt->bindValue(':search', '%' . $search . '%', SQLITE3_TEXT);
@@ -112,32 +125,39 @@ if ($view === 'stations') {
 		$rows[] = $row;
 	}
 } elseif ($view === 'sessions') {
-	$where = '';
-	if ($search !== '') {
-		$where = ' WHERE ip LIKE :search OR username LIKE :search OR backend LIKE :search';
+	$listing = new KontrolIdTable(['ip'=>'IP','username'=>'User','backend'=>'Backend',
+		'created_at'=>'Created','expires_at'=>'Expires'], $_GET, ['view'=>$view,'q'=>$search], 'expires_at');
+	// The mirror expires every few seconds. Sort and search the real lease fields.
+	$leases = [];
+	if (is_file(KID_ACCESS_DIR . '/sessions.db')) {
+		$network_db = new SQLite3(KID_ACCESS_DIR . '/sessions.db', SQLITE3_OPEN_READONLY);
+		$network_db->busyTimeout(1000);
+		$result = $network_db->query('SELECT ip,username,backend,created AS created_at,expires AS expires_at,token
+			FROM sessions WHERE expires>' . (int)$now);
+		while ($result && ($lease = $result->fetchArray(SQLITE3_ASSOC))) {
+			$lease['version'] = hash('sha256', $lease['token']);
+			unset($lease['token']);
+			$leases[$lease['ip']] = $lease;
+		}
+		$network_db->close();
 	}
-	$count_stmt = $db->prepare('SELECT COUNT(*) FROM portal_sessions' . $where);
-	if ($search !== '') {
-		$count_stmt->bindValue(':search', '%' . $search . '%', SQLITE3_TEXT);
-	}
-	$count_result = $count_stmt->execute();
-	$count_row = $count_result ? $count_result->fetchArray(SQLITE3_NUM) : array(0);
-	$row_count = (int)$count_row[0];
-	$max_page = max(1, (int)ceil($row_count / $page_size));
-	$page = min($page, $max_page);
-	$stmt = $db->prepare(
-		'SELECT ip,username,backend,created_at,expires_at,revoked FROM portal_sessions' . $where .
-		' ORDER BY expires_at DESC LIMIT :limit OFFSET :offset'
-	);
-	if ($search !== '') {
-		$stmt->bindValue(':search', '%' . $search . '%', SQLITE3_TEXT);
-	}
-	$stmt->bindValue(':limit', $page_size, SQLITE3_INTEGER);
-	$stmt->bindValue(':offset', ($page - 1) * $page_size, SQLITE3_INTEGER);
-	$result = $stmt->execute();
+	$result = $db->query('SELECT ip,username,backend,created_at,expires_at FROM portal_sessions
+		WHERE revoked=0 AND expires_at>' . (int)$now);
 	while ($result && ($row = $result->fetchArray(SQLITE3_ASSOC))) {
-		$rows[] = $row;
+		if (str_starts_with($row['backend'], 'kontrol-access:')) {
+			if (!isset($leases[$row['ip']])) { continue; }
+			$row = $leases[$row['ip']];
+		} else {
+			$row['version'] = kontrol_id_proxy_session_version($row);
+		}
+		if ($search === '' || stripos($row['ip'] . ' ' . $row['username'] . ' ' . $row['backend'], $search) !== false) {
+			$rows[] = $row;
+		}
 	}
+	$listing->sortRows($rows);
+	$row_count = count($rows);
+	$page = min($page, max(1, (int)ceil($row_count / $page_size)));
+	$rows = array_slice($rows, ($page-1)*$page_size, $page_size);
 }
 $db->close();
 
@@ -260,6 +280,22 @@ if (!empty($savemsg)) {
 	</div>
 </div>
 
+
+<div class="panel panel-default">
+	<div class="panel-heading"><h2 class="panel-title">Linux — CA and Portal Access</h2></div>
+	<div class="panel-body">
+		<p>Install the selected public CA on Linux, then let the user authenticate through the login portal. This tool creates no station enrollment, identity service or background task.</p>
+		<?php if ($provisioning_ready): ?>
+			<a class="btn btn-success" href="/kontrol_id_provisioner.php?platform=linux" download><i class="fa fa-linux"></i> Download Linux CA Provisioner</a>
+		<?php else: ?>
+			<p class="text-warning">Prepare secure provisioning in the section above before downloading.</p>
+		<?php endif; ?>
+		<p class="help-block">Run <code>sudo python3 Kontrol-ID-CA-Linux.py install</code>. Close browsers first. The invoking sudo user's existing Firefox and Chromium certificate databases are included when certutil is available. Use <code>--system-only</code> for system trust only, or <code>--browser-user USER</code> to select another user.</p>
+		<p class="help-block">To remove only the managed CA imports: <code>sudo python3 Kontrol-ID-CA-Linux.py remove</code>. New browser profiles may require running the installer again. Initial system support: Debian/Ubuntu/Mint and Fedora/RHEL/Rocky/AlmaLinux.</p>
+		<p class="help-block">Portal access requires traffic through Kontrol-ID and <strong>Unknown User Action: Redirect to Login</strong>. Installing the CA does not change proxy settings or the firewall policy. The portal identifies the authenticated user for the session.</p>
+	</div>
+</div>
+
 <div class="panel panel-default">
 	<div class="panel-heading"><h2 class="panel-title">Identity Overview</h2></div>
 	<div class="panel-body">
@@ -281,8 +317,8 @@ if (!empty($savemsg)) {
 	<div class="panel-heading"><h2 class="panel-title">Enrolled Stations</h2></div>
 	<div class="panel-body">
 		<form method="get" class="form-inline">
-			<input type="hidden" name="view" value="stations">
-			<div class="form-group"><label class="sr-only" for="station-search">Search stations</label><input class="form-control" id="station-search" name="q" value="<?=htmlspecialchars($search)?>" placeholder="IP, hostname or FQDN"></div>
+			<input type="hidden" name="view" value="stations"><?=$listing->inputs()?>
+			<div class="form-group"><label class="sr-only" for="station-search">Search stations</label><input class="form-control" id="station-search" name="q" value="<?=htmlspecialchars($search)?>" placeholder="ID, IP, hostname or comment"></div>
 			<button class="btn btn-primary" type="submit"><i class="fa fa-search"></i> Search</button>
 			<a class="btn btn-default" href="?view=stations">Clear</a>
 			<a class="btn btn-default pull-right" href="kontrol_id_status.php">Back to overview</a>
@@ -290,24 +326,25 @@ if (!empty($savemsg)) {
 	</div>
 	<div class="panel-body table-responsive">
 	<table class="table table-striped table-hover">
-		<thead><tr><th>IP</th><th>Hostname</th><th>FQDN</th><th>Enrolled</th><th>Last Seen</th><th></th></tr></thead>
+		<thead><tr><?=$listing->headers()?><th></th></tr></thead>
 		<tbody>
 		<?php foreach ($rows as $row): ?>
 		<tr>
+			<td><?=htmlspecialchars($row['registered_id'])?></td><td><?=htmlspecialchars($row['station_comment'])?></td>
 			<td><?=$row['ip'] !== '' ? htmlspecialchars($row['ip']) : '<span class="text-muted">Awaiting current IP</span>'?></td><td><?=htmlspecialchars($row['hostname'])?></td><td><?=htmlspecialchars($row['fqdn'])?></td>
 			<td><?=htmlspecialchars(date('Y-m-d H:i:s', (int)$row['enrolled_at']))?></td>
 			<td><?=$row['last_seen'] ? htmlspecialchars(date('Y-m-d H:i:s', (int)$row['last_seen'])) : 'Never'?></td>
 			<td><form method="post"><button class="btn btn-xs btn-danger" name="revoke_endpoint" value="<?=htmlspecialchars($row['cert_sha256'])?>">Remove</button></form></td>
 		</tr>
 		<?php endforeach; ?>
-		<?php if (empty($rows)): ?><tr><td colspan="6">No station matches this search.</td></tr><?php endif; ?>
+		<?php if (empty($rows)): ?><tr><td colspan="8">No station matches this search.</td></tr><?php endif; ?>
 		</tbody>
 	</table>
 	<?php if ($row_count > $page_size): ?>
 	<nav class="text-center"><ul class="pagination">
-		<?php if ($page > 1): ?><li><a href="?<?=htmlspecialchars(http_build_query(array('view' => 'stations', 'q' => $search, 'page' => $page - 1)))?>">&laquo; Previous</a></li><?php endif; ?>
+		<?php if ($page > 1): ?><li><a href="<?=$listing->pageUrl($page - 1)?>">&laquo; Previous</a></li><?php endif; ?>
 		<li class="active"><span>Page <?=$page?> of <?=max(1, (int)ceil($row_count / $page_size))?></span></li>
-		<?php if ($page * $page_size < $row_count): ?><li><a href="?<?=htmlspecialchars(http_build_query(array('view' => 'stations', 'q' => $search, 'page' => $page + 1)))?>">Next &raquo;</a></li><?php endif; ?>
+		<?php if ($page * $page_size < $row_count): ?><li><a href="<?=$listing->pageUrl($page + 1)?>">Next &raquo;</a></li><?php endif; ?>
 	</ul></nav>
 	<?php endif; ?>
 	</div>
@@ -315,10 +352,10 @@ if (!empty($savemsg)) {
 <?php elseif ($view === 'sessions'): ?>
 
 <div class="panel panel-default">
-	<div class="panel-heading"><h2 class="panel-title">Manage Portal Sessions</h2></div>
+	<div class="panel-heading"><h2 class="panel-title">Manage Active Portal Sessions</h2></div>
 	<div class="panel-body">
 		<form method="get" class="form-inline">
-			<input type="hidden" name="view" value="sessions">
+			<input type="hidden" name="view" value="sessions"><?=$listing->inputs()?>
 			<div class="form-group"><label class="sr-only" for="session-search">Search sessions</label><input class="form-control" id="session-search" name="q" value="<?=htmlspecialchars($search)?>" placeholder="IP, user or backend"></div>
 			<button class="btn btn-primary" type="submit"><i class="fa fa-search"></i> Search</button>
 			<a class="btn btn-default" href="?view=sessions">Clear</a>
@@ -327,24 +364,27 @@ if (!empty($savemsg)) {
 	</div>
 	<div class="panel-body table-responsive">
 	<table class="table table-striped table-hover">
-		<thead><tr><th>IP</th><th>User</th><th>Backend</th><th>Created</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+		<thead><tr><?=$listing->headers()?><th>Status</th><th></th></tr></thead>
 		<tbody>
-		<?php foreach ($rows as $row): $active = !$row['revoked'] && (int)$row['expires_at'] > $now; ?>
+		<?php foreach ($rows as $row): ?>
 		<tr>
 			<td><?=htmlspecialchars($row['ip'])?></td><td><?=htmlspecialchars($row['username'])?></td><td><?=htmlspecialchars($row['backend'])?></td>
 			<td><?=htmlspecialchars(date('Y-m-d H:i:s', (int)$row['created_at']))?></td><td><?=htmlspecialchars(date('Y-m-d H:i:s', (int)$row['expires_at']))?></td>
-			<td><?=$active ? '<span class="label label-success">Active</span>' : '<span class="label label-default">Expired/Revoked</span>'?></td>
-			<td><?php if ($active): ?><form method="post"><button class="btn btn-xs btn-danger" name="revoke_session" value="<?=htmlspecialchars($row['ip'])?>">Revoke</button></form><?php endif; ?></td>
+			<td><span class="label label-success">Active</span></td>
+			<td><form method="post">
+				<input type="hidden" name="session_version" value="<?=htmlspecialchars($row['version'])?>">
+				<button class="btn btn-xs btn-danger" name="revoke_session" value="<?=htmlspecialchars($row['ip'])?>">Revoke</button>
+			</form></td>
 		</tr>
 		<?php endforeach; ?>
-		<?php if (empty($rows)): ?><tr><td colspan="7">No portal session matches this search.</td></tr><?php endif; ?>
+		<?php if (empty($rows)): ?><tr><td colspan="7">No active portal session matches this search.</td></tr><?php endif; ?>
 		</tbody>
 	</table>
 	<?php if ($row_count > $page_size): ?>
 	<nav class="text-center"><ul class="pagination">
-		<?php if ($page > 1): ?><li><a href="?<?=htmlspecialchars(http_build_query(array('view' => 'sessions', 'q' => $search, 'page' => $page - 1)))?>">&laquo; Previous</a></li><?php endif; ?>
+		<?php if ($page > 1): ?><li><a href="<?=$listing->pageUrl($page - 1)?>">&laquo; Previous</a></li><?php endif; ?>
 		<li class="active"><span>Page <?=$page?> of <?=max(1, (int)ceil($row_count / $page_size))?></span></li>
-		<?php if ($page * $page_size < $row_count): ?><li><a href="?<?=htmlspecialchars(http_build_query(array('view' => 'sessions', 'q' => $search, 'page' => $page + 1)))?>">Next &raquo;</a></li><?php endif; ?>
+		<?php if ($page * $page_size < $row_count): ?><li><a href="<?=$listing->pageUrl($page + 1)?>">Next &raquo;</a></li><?php endif; ?>
 	</ul></nav>
 	<?php endif; ?>
 	</div>

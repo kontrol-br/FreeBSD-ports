@@ -132,7 +132,7 @@
 				Kerberos/SPNEGO is recommended and validates browser tickets against the package-owned keytab. The combined mode
 				tries Kerberos first and only falls back to NTLMv2 for legacy domain clients. NTLM challenges are validated through
 				Winbind; NTLMv1 and LM are not accepted. HTTP Basic
-				uses the selected local or LDAP authentication server and should only be used on a trusted client network because
+				uses the account sources and groups selected below and should only be used on a trusted client network because
 				proxy credentials are not independently encrypted on the client-to-proxy connection.
 			]]></description>
 			<type>select</type>
@@ -141,8 +141,44 @@
 				<option><name>Kerberos / SPNEGO (recommended)</name><value>kerberos</value></option>
 				<option><name>Kerberos / SPNEGO with NTLMv2 fallback</name><value>kerberos_ntlm</value></option>
 				<option><name>NTLMv2 / Winbind (legacy clients)</name><value>ntlm</value></option>
-				<option><name>HTTP Basic (Local or LDAP; trusted LAN only)</name><value>basic</value></option>
+				<option><name>HTTP Basic (trusted LAN only)</name><value>basic</value></option>
 			</options>
+		</field>
+		<field>
+			<fielddescr>Basic Authentication Mode</fielddescr>
+			<fieldname>basic_auth_mode</fieldname>
+			<description>For Local Database + Active Directory, a local account always owns its unqualified name. A failed local login is denied. Other names and domain-qualified logins use the selected directory.</description>
+			<type>select</type>
+			<default_value>local</default_value>
+			<options>
+				<option><name>Local Database</name><value>local</value></option>
+				<option><name>Active Directory</name><value>ad</value></option>
+				<option><name>Local Database + Active Directory</name><value>local_ad</value></option>
+			</options>
+		</field>
+		<field>
+			<fielddescr>Basic AD Server</fielddescr>
+			<fieldname>basic_auth_server</fieldname>
+			<description>Choose the directory for HTTP Basic proxy logins. To use LDAPS, select a server configured for LDAPS under Authentication Servers.</description>
+			<type>select_source</type>
+			<source><![CDATA[kontrol_id_authserver_options(true)]]></source>
+			<source_name>name</source_name>
+			<source_value>value</source_value>
+		</field>
+		<field>
+			<fielddescr>Basic Allowed Local Group</fielddescr>
+			<fieldname>basic_local_group</fieldname>
+			<description>Local group allowed to authenticate to the explicit proxy using HTTP Basic.</description>
+			<type>input</type>
+			<default_value>kontrol-internet-users</default_value>
+		</field>
+		<field>
+			<fielddescr>Basic Allowed AD Groups</fielddescr>
+			<fieldname>basic_ad_groups</fieldname>
+			<description>Select groups from the Basic authentication server or enter comma-separated group names.</description>
+			<type>input</type>
+			<default_value>Domain Users</default_value>
+			<size>60</size>
 		</field>
 		<field>
 			<fielddescr>Proxy FQDN</fielddescr>
@@ -154,7 +190,7 @@
 		<field>
 			<fielddescr>Active Directory Domain</fielddescr>
 			<fieldname>ad_domain</fieldname>
-			<description><![CDATA[DNS domain used for Kerberos/NTLM, for example example.corp. The Kerberos realm is generated in uppercase.]]></description>
+			<description><![CDATA[DNS domain used for Kerberos/NTLM, for example example.corp. Manage domain membership and the HTTP keytab under <a href="/kontrol_id_domain.php">Domain &amp; Keytab</a>.]]></description>
 			<type>input</type>
 			<size>60</size>
 		</field>
@@ -258,12 +294,35 @@
 			<required/>
 		</field>
 		<field>
+			<fielddescr>Mobile proxy listener</fielddescr>
+			<fieldname>mobile_listener</fieldname>
+			<description>Require a signed-in portal user on a separate explicit proxy port. Download the mobile PAC URL from WPAD &gt; Mobile PAC.</description>
+			<type>select</type>
+			<options>
+				<option><name>Disabled</name><value>off</value></option>
+				<option><name>Enabled</name><value>on</value></option>
+			</options>
+			<default_value>off</default_value>
+		</field>
+		<field>
+			<fielddescr>Mobile interface</fielddescr>
+			<fieldname>mobile_interface</fieldname>
+			<type>select_source</type>
+			<source>kontrol_id_mobile_interface_options()</source>
+			<source_name>name</source_name><source_value>value</source_value>
+			<default_value>lan</default_value>
+		</field>
+		<field>
+			<fielddescr>Mobile proxy port</fielddescr>
+			<fieldname>mobile_port</fieldname>
+			<type>input</type><default_value>3130</default_value>
+		</field>
+		<field>
 			<fielddescr>HTTPS Inspection Listener</fielddescr>
 			<fieldname>https_intercept_port</fieldname>
 			<description><![CDATA[Internal TLS inspection listener. It must differ from the HTTP listener. In transparent mode, Kontrol-ID also updates the corresponding PF redirection automatically.]]></description>
 			<type>input</type>
 			<default_value>3129</default_value>
-			<required/>
 		</field>
 		<field>
 			<name>Proxy and TLS Bypass</name>
@@ -389,15 +448,62 @@
 			<default_value>900</default_value>
 		</field>
 		<field>
-			<fielddescr>Portal Session TTL</fielddescr>
+			<fielddescr>Portal session duration (hours)</fielddescr>
 			<fieldname>portal_ttl</fieldname>
-			<description>Lifetime of a manually authenticated IP session in seconds.</description>
-			<type>input</type>
+			<description>Lifetime of a proxy login, in whole hours. Network access portal sessions are limited to 24 hours.</description>
+			<type>select_source</type>
+			<source><![CDATA[kontrol_id_portal_duration_options()]]></source>
+			<source_name>name</source_name>
+			<source_value>value</source_value>
 			<default_value>28800</default_value>
 		</field>
 		<field>
 			<name>Unknown User Fallback</name>
 			<type>listtopic</type>
+		</field>
+		<field>
+			<fielddescr>Require Identification On</fielddescr>
+			<fieldname>identity_scope</fieldname>
+			<description><![CDATA[
+				Applies to Transparent identification and Explicit proxy with endpoint identification.
+				The unknown-user action applies to the selected sources. In Access Portal, choose
+				<b>Use identification scope from General</b> to require network login for the same IPv4 sources.
+				Custom portal networks can require login independently. Outside both scopes, unknown users still follow their IP and policy-group ACLs.
+				Choose all networks to retain the existing behavior. In explicit mode, firewall rules must also prevent
+				direct Internet access from enforced networks; PAC/WPAD alone cannot force clients through the proxy.
+			]]></description>
+			<type>select</type>
+			<default_value>all</default_value>
+			<options>
+				<option><name>All source networks (existing behavior)</name><value>all</value></option>
+				<option><name>Only selected VLANs / source networks</name><value>selected</value></option>
+			</options>
+		</field>
+		<field>
+			<fielddescr>Identification VLANs / Interfaces</fielddescr>
+			<fieldname>identity_scope_interfaces</fieldname>
+			<description><![CDATA[
+				Require identification for the primary IPv4/IPv6 subnets of these configured interfaces.
+				Add VLAN 101 first, then VLAN 102 when its workstations have been provisioned.
+				For VLANs routed by another device, enter their source subnets below instead.
+				Leave this list unselected when using only the source entries below.
+			]]></description>
+			<type>interfaces_selection</type>
+			<hideinterfaceregex>loopback</hideinterfaceregex>
+			<multiple/>
+		</field>
+		<field>
+			<fielddescr>Additional Identification Sources</fielddescr>
+			<fieldname>identity_scope_sources</fieldname>
+			<description><![CDATA[
+				IPs, CIDR networks, address ranges or host/network firewall aliases, for example
+				192.168.101.0/24 or 192.168.102.20-192.168.102.80. Enter one item per line,
+				or separate items with commas or semicolons. These entries are combined with the selected interfaces.
+				Interface and alias changes take effect after applying the Kontrol-ID configuration.
+			]]></description>
+			<type>textarea</type>
+			<cols>80</cols>
+			<rows>6</rows>
 		</field>
 		<field>
 			<fielddescr>Unknown Username</fielddescr>
@@ -467,34 +573,43 @@
 		<field>
 			<fielddescr>Directory Integration</fielddescr>
 			<description><![CDATA[
-				Basic authentication and the fallback portal reuse a server from
-				<a href="/system_authservers.php">System &gt; User Manager &gt; Authentication Servers</a> without duplicating its
-				credentials. Kerberos and NTLM domain membership are managed separately under <strong>Domain and Keytab</strong>.
-				The local database remains available for networks without Active Directory.
+				Choose who can sign in to the access portal. Directory servers are configured under
+				<a href="/system_authservers.php">System &gt; User Manager &gt; Authentication Servers</a>.
 			]]></description>
 			<type>info</type>
 		</field>
 		<field>
-			<fielddescr>Authentication Server</fielddescr>
-			<fieldname>auth_server</fieldname>
-			<description><![CDATA[Select the Kontrol local database or an LDAP/AD authentication server already managed by the base system. Credentials are never copied into the Kontrol-ID package configuration.]]></description>
-			<type>select_source</type>
-			<source><![CDATA[kontrol_id_authserver_options()]]></source>
-			<source_name>name</source_name>
-			<source_value>value</source_value>
-			<default_value>Local Database</default_value>
+			<fielddescr>Portal Authentication Mode</fielddescr>
+			<fieldname>portal_auth_mode</fieldname>
+			<description>Choose which accounts can sign in to the portal. In Local + AD, unqualified names belonging to local accounts always use the local database. Other names and domain-qualified logins use the selected AD server.</description>
+			<type>select</type>
+			<default_value>local</default_value>
+			<options>
+				<option><name>Local only</name><value>local</value></option>
+				<option><name>AD only</name><value>ad</value></option>
+				<option><name>Local + AD</name><value>local_ad</value></option>
+			</options>
 		</field>
 		<field>
-			<fielddescr>Local Allowed Group</fielddescr>
+			<fielddescr>Portal AD Server</fielddescr>
+			<fieldname>auth_server</fieldname>
+			<description>Select the directory server for portal logins in AD only or Local + AD mode.</description>
+			<type>select_source</type>
+			<source><![CDATA[kontrol_id_authserver_options(true)]]></source>
+			<source_name>name</source_name>
+			<source_value>value</source_value>
+		</field>
+		<field>
+			<fielddescr>Portal Allowed Local Group</fielddescr>
 			<fieldname>local_group</fieldname>
 			<description>Local Kontrol users must belong to this non-administrative group.</description>
 			<type>input</type>
 			<default_value>kontrol-internet-users</default_value>
 		</field>
 		<field>
-			<fielddescr>Allowed AD Groups</fielddescr>
+			<fielddescr>Portal Allowed AD Groups</fielddescr>
 			<fieldname>ad_groups</fieldname>
-			<description>Comma-separated AD/LDAP group names. Matching is case-insensitive.</description>
+			<description>Browse the selected AD server by OU or search for security groups. Using a directory selection replaces the manual list. Manual group names are comma-separated.</description>
 			<type>input</type>
 			<default_value>Domain Users</default_value>
 			<size>60</size>
@@ -572,6 +687,7 @@
 		</field>
 	</fields>
 	<custom_php_validation_command>
+		$kontrol_id_general_settings_before = kontrol_id_get_settings();
 		/* Keep the generic package editor's write_config() audit entry explicit
 		 * even on platform versions that lose this parsed XML value during POST. */
 		$pkg['addedit_string'] = 'Kontrol-ID: changed settings.';
@@ -581,6 +697,10 @@
 		kontrol_id_print_general_auth_visibility();
 	</custom_php_after_form_command>
 	<custom_php_resync_config_command>
+		if (isset($kontrol_id_general_settings_before)) {
+			kontrol_id_restore_unedited_general_settings(
+				$kontrol_id_general_settings_before, $pkg['fields']['field']);
+		}
 		kontrol_id_resync();
 		if (!empty($_POST['_kontrol_id_activation_deferred'])) {
 			$savemsg = 'General settings were saved. Kontrol-ID remains disabled: ' .

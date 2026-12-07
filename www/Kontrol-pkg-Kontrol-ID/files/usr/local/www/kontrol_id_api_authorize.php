@@ -81,6 +81,23 @@ if (!$authorized) {
 	kontrol_id_api_authorize_response(401, array('ok' => false, 'error' => 'Invalid username or password'));
 }
 
+// Metadata and conflicts are disclosed only after administrator authentication.
+try {
+	$metadata = kontrol_id_station_identity_fields($request['registeredId'] ?? '', $request['stationComment'] ?? '');
+	if ($metadata['registered_id'] !== '' && strcasecmp($metadata['registered_id'], kontrol_id_get_settings()['unknown_user']) === 0) {
+		throw new InvalidArgumentException('O ID não pode ser igual à identidade configurada para usuários desconhecidos.');
+	}
+	$previous_fingerprint = kontrol_id_station_renewal_proof($db, $request, $hostname, $fqdn, $metadata, $challenge);
+} catch (InvalidArgumentException $error) {
+	$db->close();
+	kontrol_id_api_authorize_response(400, array('ok' => false, 'error' => $error->getMessage()));
+}
+if (kontrol_id_station_id_in_use($db, $metadata['registered_id'], $previous_fingerprint)) {
+	$db->close();
+	kontrol_id_api_authorize_response(409, array('ok' => false, 'errorCode' => 'registered_id_in_use',
+		'error' => 'Este ID já está em uso por outra estação.'));
+}
+
 $webcert_ref = config_get_path('system/webgui/ssl-certref');
 $webcert = $webcert_ref ? kontrol_id_extract_item(lookup_cert($webcert_ref)) : array();
 $fingerprint = !empty($webcert['crt']) ?
@@ -95,8 +112,8 @@ $now = time();
 $db->exec('DELETE FROM enrollment_authorizations WHERE expires_at<' . (int)$now .
 	' OR (consumed<>0 AND created_at<' . (int)($now - 3600) . ')');
 $stmt = $db->prepare('INSERT INTO enrollment_authorizations ' .
-	'(code_hash,pkce_challenge,hostname,fqdn,approved_by,created_at,expires_at,consumed) ' .
-	'VALUES(:code_hash,:challenge,:hostname,:fqdn,:approved_by,:created_at,:expires_at,0)');
+	'(code_hash,pkce_challenge,hostname,fqdn,approved_by,created_at,expires_at,consumed,registered_id,station_comment,previous_fingerprint) ' .
+	'VALUES(:code_hash,:challenge,:hostname,:fqdn,:approved_by,:created_at,:expires_at,0,:registered_id,:station_comment,:previous)');
 $stmt->bindValue(':code_hash', hash('sha256', $code), SQLITE3_TEXT);
 $stmt->bindValue(':challenge', $challenge, SQLITE3_TEXT);
 $stmt->bindValue(':hostname', $hostname, SQLITE3_TEXT);
@@ -104,6 +121,9 @@ $stmt->bindValue(':fqdn', $fqdn, SQLITE3_TEXT);
 $stmt->bindValue(':approved_by', $username, SQLITE3_TEXT);
 $stmt->bindValue(':created_at', $now, SQLITE3_INTEGER);
 $stmt->bindValue(':expires_at', $now + 300, SQLITE3_INTEGER);
+$stmt->bindValue(':registered_id', $metadata['registered_id'], SQLITE3_TEXT);
+$stmt->bindValue(':station_comment', $metadata['station_comment'], SQLITE3_TEXT);
+$stmt->bindValue(':previous', $previous_fingerprint, SQLITE3_TEXT);
 $stored = $stmt->execute();
 $db->close();
 if ($stored === false) {
@@ -115,6 +135,8 @@ log_auth_event(LOG_AUTH_EVENT_LOGIN, cleanup_invalid_username($username),
 kontrol_id_api_authorize_response(200, array(
 	'ok' => true,
 	'authorizationCode' => $code,
+	'registeredId' => $metadata['registered_id'],
+	'stationComment' => $metadata['station_comment'],
 	'serverCertificateSha256' => $fingerprint,
 	'expiresIn' => 300
 ));

@@ -1,0 +1,21 @@
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -3260,1 +3260,17 @@
+-            if (clientuser == oldclientuser) {
++            const bool endpoint_identity = auth_plugin->getPluginName().compare("kontrol-identity") == 0;
++            if (endpoint_identity && SBauth.user_source == "iot-device") {
++                // Resolve against the very list generation used by this connection.
++                // A renamed or deleted group must never fall through to Default.
++                SBauth.filter_group = -1;
++                for (int group = 0; group < ldl->numfg; ++group) {
++                    if (ldl->fg[group] && ldl->fg[group]->name == SBauth.group_source) {
++                        SBauth.filter_group = group;
++                        break;
++                    }
++                }
++                if (SBauth.filter_group < 0) {
++                    rc = -1;
++                    return false;
++                }
++            }
++            if (!endpoint_identity && clientuser == oldclientuser) {
