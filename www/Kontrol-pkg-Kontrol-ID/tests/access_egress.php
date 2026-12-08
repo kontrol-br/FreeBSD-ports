@@ -23,7 +23,7 @@ foreach (['transparent'=>true, 'explicit_identity'=>false] as $mode=>$direct) {
 			throw new RuntimeException("Unscoped portal decision in {$mode}");
 		}
 	}
-	if (!str_contains(kontrol_id_access_rules('nat', $settings), 'KID_ACCESS_PENDING')) {
+	if (!str_contains(kontrol_id_access_rules('nat', $settings), 'KID_ACCESS_CAPTURE')) {
 		throw new RuntimeException("Missing captive discovery in {$mode}");
 	}
 }

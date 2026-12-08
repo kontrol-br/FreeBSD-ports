@@ -16,6 +16,24 @@ ACLs and firewall rules. They can open the HTTPS portal voluntarily if DNS
 and firewall rules permit it. Such a login creates a proxy session without
 granting direct Internet access through the network portal.
 
+Registered IoT devices use their device ID and assigned group on the standard
+proxy, including inside the portal scope. The proxy checks the peer IPv4 and
+the local address of the selected interface. Reserve the IP in DHCP or set it
+statically. In explicit mode the device must send its traffic to the proxy.
+The dedicated mobile listener continues to require a portal session.
+
+To exempt a registered device from content filtering while retaining its ID
+and group in the access log, add its Device ID to Users > Exception User List.
+A matching user ban or client IP ban still blocks the request. Removing the
+user exception restores the device group's ACLs on new requests. Client IP
+exceptions are evaluated before identification and may log without a user ID.
+
+Inside a captive network, the controller excludes registered devices from
+`KID_ACCESS_CAPTURE` (HTTP login redirect) but keeps them in
+`KID_ACCESS_PENDING` (direct traffic restrictions). It never adds a device
+to `KID_ACCESS_AUTH` based on its registration. A device can therefore report
+`captive: false` without holding a network login or receiving direct access.
+
 WAN interfaces and native captive-portal overlaps are
 rejected. This first implementation blocks IPv6 on selected interfaces and
 rejects interfaces with routed IPv6; use dedicated IPv4 VLANs.

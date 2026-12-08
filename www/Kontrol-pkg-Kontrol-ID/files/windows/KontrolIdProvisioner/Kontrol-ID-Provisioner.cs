@@ -23,9 +23,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("Kontrol")]
 [assembly: AssemblyProduct("Kontrol-ID Provisioner")]
 [assembly: AssemblyCopyright("Copyright © 2016-2026 Kontrol Tecnologia EPP")]
-[assembly: AssemblyVersion("0.5.0.98")]
-[assembly: AssemblyFileVersion("0.5.0.98")]
-[assembly: AssemblyInformationalVersion("0.5.0.98")]
+[assembly: AssemblyVersion("0.5.0.99")]
+[assembly: AssemblyFileVersion("0.5.0.99")]
+[assembly: AssemblyInformationalVersion("0.5.0.99")]
 
 namespace Kontrol.Identity.Provisioner
 {
@@ -170,7 +170,7 @@ namespace Kontrol.Identity.Provisioner
 
         private void RefreshStationState()
         {
-            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Kontrol\Kontrol-ID")) {
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
                 stationConfigured = key != null;
                 string configuredAppliance = key == null ? "" : Convert.ToString(key.GetValue("Appliance", ""));
                 if (!String.IsNullOrWhiteSpace(configuredAppliance))
@@ -238,6 +238,9 @@ namespace Kontrol.Identity.Provisioner
                     throw new InvalidOperationException("Execute o Provisioner com privilégios administrativos.");
                 if (packageConfiguration == null)
                     throw new InvalidOperationException("Baixe um Provisioner configurado diretamente na GUI do Kontrol-ID.");
+                // Check ownership before importing the CA or registering a new endpoint.
+                using (RegistryKey state = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath))
+                    StationAccount.CheckOwner(state);
                 var trustCa = new X509Certificate2(Encoding.ASCII.GetBytes(packageConfiguration.CaPem));
                 AddCertificate(StoreName.Root, trustCa);
                 ApiAuthorization authorization = await Task.Run(() =>
@@ -356,7 +359,7 @@ namespace Kontrol.Identity.Provisioner
             string registeredIdentity, string stationDescription, string challenge)
         {
             string thumbprint = "";
-            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Kontrol\Kontrol-ID")) {
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
                 if (key != null) thumbprint = Convert.ToString(key.GetValue("ServerCertificateThumbprint", ""));
             }
             if (String.IsNullOrWhiteSpace(thumbprint)) return;
@@ -403,7 +406,9 @@ namespace Kontrol.Identity.Provisioner
             string previousServerThumbprint = "";
             string previousCaThumbprint = "";
             string previousIssuerThumbprint = "";
-            using (RegistryKey previous = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Kontrol\Kontrol-ID")) {
+            string expectedSid;
+            using (RegistryKey previous = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
+                expectedSid = StationAccount.CheckOwner(previous);
                 if (previous != null) {
                     previousServerThumbprint = Convert.ToString(previous.GetValue("ServerCertificateThumbprint", ""));
                     previousCaThumbprint = Convert.ToString(previous.GetValue("CaCertificateThumbprint", ""));
@@ -446,6 +451,8 @@ namespace Kontrol.Identity.Provisioner
                 string resourceUri = GetRequiredString(response, "resourceUri");
                 int winrmPort = Convert.ToInt32(response["winrmPort"]);
                 string account = GetRequiredString(response, "localAccount");
+                if (account != StationAccount.Name)
+                    throw new InvalidOperationException("Nome de conta técnica inesperado na resposta do Kontrol.");
 
                 Append("Instalando a CA e associando o certificado à chave privada local...");
                 var caCertificate = new X509Certificate2(Encoding.ASCII.GetBytes(caPem));
@@ -463,7 +470,8 @@ namespace Kontrol.Identity.Provisioner
 
                 // Persist the rollback manifest before changing WinRM or the local account.
                 // If a later step fails, the Remove button can still unwind partial state.
-                using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Kontrol\Kontrol-ID")) {
+                string password = NativeMethods.GeneratePassword(40);
+                using (RegistryKey key = Registry.LocalMachine.CreateSubKey(StationAccount.StatePath)) {
                     key.SetValue("ServerCertificateThumbprint", serverCertificate.Thumbprint, RegistryValueKind.String);
                     key.SetValue("ServerCertificateSha256", serverSha256, RegistryValueKind.String);
                     key.SetValue("CaCertificateThumbprint", caCertificate.Thumbprint, RegistryValueKind.String);
@@ -477,13 +485,11 @@ namespace Kontrol.Identity.Provisioner
                     key.SetValue("TrustCaThumbprint", trustCaThumbprint, RegistryValueKind.String);
                     key.SetValue("RegisteredId", GetString(response, "registeredId", ""), RegistryValueKind.String);
                     key.SetValue("StationComment", GetString(response, "stationComment", ""), RegistryValueKind.String);
+                    Append("Configurando a conta local KontrolIdentity, sem logon interativo ou RDP...");
+                    NativeMethods.CreateOrUpdateLocalUser(account, password, expectedSid, key);
                 }
-
-                Append("Criando conta técnica aleatória e aplicando restrições de logon...");
-                string password = NativeMethods.GeneratePassword(40);
-                NativeMethods.CreateOrUpdateLocalUser(account, password);
-                NativeMethods.AddToRemoteManagementUsers(account);
                 NativeMethods.AddDenyInteractiveRights(account);
+                NativeMethods.AddToRemoteManagementUsers(account);
 
                 string[] applianceAddresses = ResolveAddresses(baseUri.DnsSafeHost);
                 Append("Configurando WinRM HTTPS e firewall restrito ao Kontrol...");
@@ -492,6 +498,9 @@ namespace Kontrol.Identity.Provisioner
                 RunProcess("powershell.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -",
                     script, true);
 
+                using (RegistryKey state = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath, true))
+                    StationAccount.UpdateSignInTile(state, false);
+                Append("KontrolIdentity removida da tela de entrada. A conta continua em Usuários Locais.");
                 RemovePriorStationCertificates(serverCertificate.Thumbprint, caCertificate.Subject);
                 if (!String.IsNullOrWhiteSpace(previousServerThumbprint) &&
                     !String.Equals(NormalizeThumbprint(previousServerThumbprint), NormalizeThumbprint(serverCertificate.Thumbprint), StringComparison.OrdinalIgnoreCase))
@@ -508,7 +517,7 @@ namespace Kontrol.Identity.Provisioner
 
         private void RemoveProvisioning()
         {
-            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Kontrol\Kontrol-ID")) {
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath, true)) {
                 if (key == null) {
                     throw new InvalidOperationException("Esta estação não possui uma inscrição Kontrol-ID registrada.");
                 }
@@ -516,7 +525,7 @@ namespace Kontrol.Identity.Provisioner
                 string caThumb = Convert.ToString(key.GetValue("CaCertificateThumbprint", ""));
                 string subject = Convert.ToString(key.GetValue("ClientSubject", ""));
                 string resource = Convert.ToString(key.GetValue("ResourceUri", ""));
-                string account = Convert.ToString(key.GetValue("LocalAccount", "KontrolIdentity"));
+                string accountSid = StationAccount.CheckOwner(key);
                 string applianceUrl = Convert.ToString(key.GetValue("Appliance", ""));
                 string webGuiFingerprint = NormalizeThumbprint(Convert.ToString(key.GetValue("WebGuiFingerprint", "")));
                 string trustCaThumbprint = NormalizeThumbprint(Convert.ToString(key.GetValue("TrustCaThumbprint", "")));
@@ -525,14 +534,17 @@ namespace Kontrol.Identity.Provisioner
                 } catch (Exception ex) {
                     Append("Aviso: Falha ao notificar a API do Kontrol (" + ex.Message + "). Prosseguindo com a limpeza local completa da estação...");
                 }
-                string script = BuildRemovalScript(certThumb, subject, resource, caThumb, account);
+                string cleanupSid = accountSid ?? key.GetValue("LocalAccountSid") as string;
+                string script = BuildRemovalScript(certThumb, subject, resource, caThumb, cleanupSid);
                 RunProcess("powershell.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -",
                     script, true);
                 RemoveCertificate(StoreName.My, certThumb);
                 RemoveCertificate(StoreName.Root, caThumb);
-                NativeMethods.DeleteLocalUser(account);
+                StationAccount.UpdateSignInTile(key, true);
+                if (accountSid != null && StationAccount.CheckOwner(key) == accountSid)
+                    NativeMethods.DeleteLocalUser(StationAccount.Name);
             }
-            Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Kontrol\Kontrol-ID", false);
+            Registry.LocalMachine.DeleteSubKeyTree(StationAccount.StatePath, false);
         }
 
         private void RequestRemoteUnenrollment(string applianceUrl, string webGuiFingerprint,
@@ -760,21 +772,21 @@ namespace Kontrol.Identity.Provisioner
                 "Restart-Service -Name WinRM\n";
         }
 
-        private static string BuildRemovalScript(string certThumb, string subject, string resource, string issuer, string account)
+        private static string BuildRemovalScript(string certThumb, string subject, string resource, string issuer, string accountSid)
         {
-            return "$ErrorActionPreference='Stop'\n$thumb='" + Ps(certThumb) + "'\n$subject='" + Ps(subject) + "'\n$resource='" + Ps(resource) + "'\n$issuer='" + Ps(issuer) + "'\n$account='" + Ps(account) + "'\n" +
+            return "$ErrorActionPreference='Stop'\n$thumb='" + Ps(certThumb) + "'\n$subject='" + Ps(subject) + "'\n$resource='" + Ps(resource) + "'\n$issuer='" + Ps(issuer) + "'\n$accountSid='" + Ps(accountSid ?? "") + "'\n" +
                 "Get-ChildItem WSMan:\\localhost\\ClientCertificate -ErrorAction SilentlyContinue | Where-Object { $_.Keys -contains ('Issuer=' + $issuer) } | Remove-Item -Recurse -Force\n" +
                 "Get-ChildItem WSMan:\\localhost\\Listener -ErrorAction SilentlyContinue | Where-Object { $_.Keys -contains 'Transport=HTTPS' -and (Get-Item -LiteralPath ($_.PSPath + '\\CertificateThumbprint')).Value -eq $thumb } | Remove-Item -Recurse -Force\n" +
-                "$accountSid=(New-Object System.Security.Principal.NTAccount($env:COMPUTERNAME,$account)).Translate([System.Security.Principal.SecurityIdentifier])\n" +
+                "if ($accountSid) {\n" +
                 "$security=[wmiclass]'\\\\.\\root\\cimv2:__SystemSecurity'\n$current=$security.GetSD()\n" +
                 "if ($current.ReturnValue -ne 0) { throw \"WMI GetSD falhou ($($current.ReturnValue)).\" }\n" +
                 "$descriptor=[System.Security.AccessControl.RawSecurityDescriptor]::new([byte[]]$current.SD,0)\n" +
-                "$kept=@($descriptor.DiscretionaryAcl | Where-Object { -not (($_ -is [System.Security.AccessControl.KnownAce]) -and $_.SecurityIdentifier.Value -eq $accountSid.Value) })\n" +
+                "$kept=@($descriptor.DiscretionaryAcl | Where-Object { -not (($_ -is [System.Security.AccessControl.KnownAce]) -and $_.SecurityIdentifier.Value -eq $accountSid) })\n" +
                 "$acl=[System.Security.AccessControl.RawAcl]::new($descriptor.DiscretionaryAcl.Revision,$kept.Count)\n" +
                 "foreach ($entry in $kept) { $acl.InsertAce($acl.Count,$entry) }\n$descriptor.DiscretionaryAcl=$acl\n" +
                 "$bytes=New-Object byte[] $descriptor.BinaryLength\n$descriptor.GetBinaryForm($bytes,0)\n$updated=$security.SetSD($bytes)\n" +
                 "if ($updated.ReturnValue -ne 0) { throw \"WMI SetSD falhou ($($updated.ReturnValue)).\" }\n" +
-                "Get-NetFirewallRule -DisplayName 'Kontrol-ID WinRM HTTPS' -ErrorAction SilentlyContinue | Remove-NetFirewallRule\n";
+                "}\n\nGet-NetFirewallRule -DisplayName 'Kontrol-ID WinRM HTTPS' -ErrorAction SilentlyContinue | Remove-NetFirewallRule\n";
         }
 
         private static string Ps(string value) { return (value ?? "").Replace("'", "''"); }
@@ -896,10 +908,71 @@ namespace Kontrol.Identity.Provisioner
         }
     }
 
+    internal static class StationAccount
+    {
+        internal const string StatePath = @"SOFTWARE\Kontrol\Kontrol-ID";
+        internal const string Name = "KontrolIdentity";
+        internal const string Description = "Conta técnica restrita do Kontrol-ID";
+        private const string TilePath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList";
+        private const string PreviousTile = "PreviousSignInTile";
+
+        internal static string CheckOwner(RegistryKey state)
+        {
+            string comment;
+            string sid = NativeMethods.LocalSid(Name, out comment);
+            if (sid == null) return null;
+            VerifyOwner(state, sid, comment);
+            return sid;
+        }
+
+        internal static void VerifyOwner(RegistryKey state, string sid, string comment)
+        {
+            if (state != null && (string)state.GetValue("LocalAccount") == Name) {
+                object saved = state.GetValue("LocalAccountSid");
+                if (saved != null && (string)saved == sid) return;
+                // Earlier releases recorded the enrollment and comment but no SID.
+                if (saved == null && comment == Description &&
+                    !String.IsNullOrWhiteSpace(state.GetValue("ServerCertificateThumbprint") as string) &&
+                    !String.IsNullOrWhiteSpace(state.GetValue("IssuerThumbprint") as string)) return;
+            }
+            throw new InvalidOperationException("Já existe uma conta KontrolIdentity que não corresponde à inscrição desta estação. Verifique a conta antes de continuar.");
+        }
+
+        internal static void UpdateSignInTile(RegistryKey state, bool restore)
+        {
+            if (CheckOwner(state) == null && !restore)
+                throw new InvalidOperationException("Conta técnica não encontrada.");
+            if (restore && state.GetValue(PreviousTile) == null) return;
+            using (RegistryKey machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey list = restore ? machine.OpenSubKey(TilePath, true) : machine.CreateSubKey(TilePath)) {
+                if (list != null) SetTile(state, list, restore);
+            }
+        }
+
+        // Only the Windows sign-in tile is affected. Logon rights are enforced separately.
+        internal static void SetTile(RegistryKey state, RegistryKey list, bool restore)
+        {
+            object current = list.GetValue(Name);
+            object previous = state.GetValue(PreviousTile);
+            if (restore) {
+                // Preserve any administrator change made after enrollment.
+                if (previous == null || !Object.Equals(current, 0)) return;
+                if (Object.Equals(previous, "absent")) list.DeleteValue(Name, false);
+                else list.SetValue(Name, (int)previous, RegistryValueKind.DWord);
+                return;
+            }
+            if (current != null && !(current is int))
+                throw new InvalidOperationException("Preferência de logon de KontrolIdentity com tipo inesperado.");
+            if (previous == null || !Object.Equals(current, 0))
+                state.SetValue(PreviousTile, current ?? "absent");
+            list.SetValue(Name, 0, RegistryValueKind.DWord);
+        }
+    }
+
     internal static class NativeMethods
     {
         private const int NERR_Success = 0;
-        private const int NERR_UserExists = 2224;
+        private const int NERR_UserNotFound = 2221;
         private const uint UF_SCRIPT = 0x0001;
         private const uint UF_DONT_EXPIRE_PASSWD = 0x10000;
         private const uint USER_PRIV_USER = 1;
@@ -908,6 +981,8 @@ namespace Kontrol.Identity.Provisioner
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct USER_INFO_1 { public string name; public string password; public uint password_age; public uint priv; public string home_dir; public string comment; public uint flags; public string script_path; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct USER_INFO_23 { public string name, fullName, comment; public uint flags; public IntPtr sid; }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct USER_INFO_1003 { public string password; }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -920,6 +995,8 @@ namespace Kontrol.Identity.Provisioner
         private struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
 
         [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)] private static extern int NetUserAdd(string servername, int level, ref USER_INFO_1 buf, out uint parm_err);
+        [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)] private static extern int NetUserGetInfo(string servername, string username, int level, out IntPtr buffer);
+        [DllImport("Netapi32.dll")] private static extern int NetApiBufferFree(IntPtr buffer);
         [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)] private static extern int NetUserSetInfo(string servername, string username, int level, IntPtr buf, out uint parm_err);
         [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)] private static extern int NetUserDel(string servername, string username);
         [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)] private static extern int NetLocalGroupAddMembers(string servername, string groupname, int level, ref LOCALGROUP_MEMBERS_INFO_3 buf, int totalentries);
@@ -945,15 +1022,41 @@ namespace Kontrol.Identity.Provisioner
             return new string(chars.OrderBy(c => Guid.NewGuid()).ToArray());
         }
 
-        public static void CreateOrUpdateLocalUser(string username, string password)
+        internal static string LocalSid(string username, out string comment)
         {
-            var info = new USER_INFO_1 { name = username, password = password, priv = USER_PRIV_USER,
-                comment = "Conta técnica restrita do Kontrol-ID", flags = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD };
+            IntPtr buffer;
+            comment = null;
+            int result = NetUserGetInfo(null, username, 23, out buffer);
+            if (result == NERR_UserNotFound) return null;
+            if (result != NERR_Success)
+                throw new InvalidOperationException("Falha ao consultar a conta técnica (" + result + ").");
+            try {
+                var user = (USER_INFO_23)Marshal.PtrToStructure(buffer, typeof(USER_INFO_23));
+                comment = user.comment;
+                return new SecurityIdentifier(user.sid).Value;
+            } finally { NetApiBufferFree(buffer); }
+        }
+
+        public static void CreateOrUpdateLocalUser(string username, string password, string expectedSid, RegistryKey state)
+        {
             uint parameter;
-            int result = NetUserAdd(null, 1, ref info, out parameter);
-            if (result != NERR_Success && result != NERR_UserExists)
-                throw new InvalidOperationException("Não foi possível criar a conta técnica (NetUserAdd " + result + ").");
-            if (result == NERR_UserExists) SetUserInfo(username, 1003, new USER_INFO_1003 { password = password }, out parameter);
+            if (expectedSid == null) {
+                state.SetValue("LocalAccountSid", "", RegistryValueKind.String);
+                var info = new USER_INFO_1 { name = username, password = password, priv = USER_PRIV_USER,
+                    comment = StationAccount.Description, flags = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD };
+                int result = NetUserAdd(null, 1, ref info, out parameter);
+                if (result != NERR_Success)
+                    throw new InvalidOperationException("Não foi possível criar a conta técnica (NetUserAdd " + result + ").");
+                string comment;
+                expectedSid = LocalSid(username, out comment);
+                if (expectedSid == null || comment != StationAccount.Description)
+                    throw new InvalidOperationException("Não foi possível confirmar a conta técnica criada.");
+            } else {
+                if (StationAccount.CheckOwner(state) != expectedSid)
+                    throw new InvalidOperationException("A conta técnica mudou durante a inscrição.");
+                SetUserInfo(username, 1003, new USER_INFO_1003 { password = password }, out parameter);
+            }
+            state.SetValue("LocalAccountSid", expectedSid, RegistryValueKind.String);
             SetUserInfo(username, 1008, new USER_INFO_1008 { flags = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD }, out parameter);
         }
 
@@ -1009,7 +1112,7 @@ namespace Kontrol.Identity.Provisioner
         public static void DeleteLocalUser(string username)
         {
             int result = NetUserDel(null, username);
-            if (result != NERR_Success && result != 2221)
+            if (result != NERR_Success && result != NERR_UserNotFound)
                 throw new InvalidOperationException("Não foi possível remover a conta técnica (" + result + ").");
         }
     }

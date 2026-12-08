@@ -250,6 +250,7 @@ function kontrol_id_access_runtime($settings = null) {
 		throw new Exception('Select a distinct portal HTTP capture port between 1024 and 65535.');
 	}
 	return array('enabled' => true, 'interfaces' => $interfaces, 'sources' => $sources,
+		'separate_capture' => true,
 		'port' => $port, 'proxy_port' => (int)$settings['http_proxy_port'],
 		'ttl' => 3600 * min(24, kontrol_id_portal_duration_hours($settings['portal_ttl'])),
 		'allow_direct' => $settings['access_mode'] === 'transparent',
@@ -309,6 +310,23 @@ function kontrol_id_access_pending(array $sources, array $authorized) {
 	return array_values(array_unique($result));
 }
 
+// Consume the same atomically replaced, validated registry as the proxy.
+// These addresses skip login only. They never become network authorizations.
+function kontrol_id_access_devices(array $runtime, $path = '/var/etc/kontrol-id/iot-devices.tsv') {
+	$devices = array();
+	$locals = array_column($runtime['interfaces'] ?? array(), 'ip');
+	foreach (@file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: array() as $line) {
+		$fields = explode("\t", $line);
+		if (count($fields) !== 4) { continue; }
+		[$ip, $local, $name, $group] = $fields;
+		if ($name !== '' && $group !== '' && in_array($local, $locals, true) &&
+		    kontrol_id_access_contains($ip, $runtime['sources'])) {
+			$devices[$ip] = $local;
+		}
+	}
+	return $devices;
+}
+
 function kontrol_id_access_db() {
 	if (!is_dir(KID_ACCESS_DIR)) { mkdir(KID_ACCESS_DIR, 0700, true); }
 	chmod(KID_ACCESS_DIR, 0700); chown(KID_ACCESS_DIR, 'root');
@@ -335,7 +353,9 @@ function kontrol_id_access_neighbors() {
 
 function kontrol_id_access_grant($ip, $username, $backend) {
 	$runtime = kontrol_id_access_runtime();
-	if (!kontrol_id_access_contains($ip, $runtime['sources'])) { throw new Exception('This source is outside the access portal scope.'); }
+	if (!kontrol_id_access_contains($ip, $runtime['sources']) || isset(kontrol_id_access_devices($runtime)[$ip])) {
+		throw new Exception('This source is outside the access portal scope.');
+	}
 	$neighbors = kontrol_id_access_neighbors();
 	$token = bin2hex(random_bytes(24));
 	$db = kontrol_id_access_db();
@@ -357,6 +377,9 @@ function kontrol_id_access_status($ip) {
 	$runtime = json_decode((string)@file_get_contents(KID_ACCESS_RUNTIME), true);
 	$required = !empty($runtime['enabled']) && kontrol_id_access_contains($ip, $runtime['sources'] ?? array());
 	$state = json_decode((string)@file_get_contents(KID_ACCESS_STATE), true);
+	if (($state['updated'] ?? 0) >= time()-5 && isset($state['devices'][$ip])) {
+		$required = false;
+	}
 	$session = ($state['updated'] ?? 0) >= time()-5 ? ($state['sessions'][$ip] ?? null) : null;
 	return array('required'=>$required, 'authorized'=>is_array($session) && ($session['expires'] ?? 0)>time(),
 		'session'=>$session, 'portal'=>$runtime['portal'] ?? kontrol_id_portal_url());
@@ -490,6 +513,7 @@ function kontrol_id_access_rules($type, $settings = null) {
 	if ($type === 'pfearly') {
 		$initial = implode(', ', kontrol_id_access_pending($r['sources'], array()));
 		$rules .= "table <KID_ACCESS_PENDING> persist { {$initial} }\n" .
+			"table <KID_ACCESS_CAPTURE> persist { {$initial} }\n" .
 			"table <KID_ACCESS_AUTH> persist\n";
 		$webport = (int)config_get_path('system/webgui/port', 443) ?: 443;
 		foreach ($r['interfaces'] as $entry) {
@@ -510,7 +534,7 @@ function kontrol_id_access_rules($type, $settings = null) {
 		}
 	} elseif ($type === 'nat') {
 		foreach ($r['interfaces'] as $entry) {
-			$rules .= "rdr pass on {$entry['real']} inet proto tcp from <KID_ACCESS_PENDING> to !({$entry['real']}) port 80 -> {$entry['ip']} port {$r['port']}\n";
+			$rules .= "rdr pass on {$entry['real']} inet proto tcp from <KID_ACCESS_CAPTURE> to !({$entry['real']}) port 80 -> {$entry['ip']} port {$r['port']}\n";
 		}
 	} elseif (($type === 'filter' || $type === 'rule') && $r['allow_direct']) {
 		// PF accepts a positive address list. Exclude RFC1918, loopback,
@@ -541,8 +565,8 @@ function kontrol_id_access_configure() {
 	kontrol_id_atomic_write(KID_ACCESS_SCOPE, "scope=selected\n" . implode("\n", $r['sources']) . "\n", 0640, 'proxy');
 	if (!empty($r['enabled'])) {
 		kontrol_id_access_db()->close();
-		// An older running controller still grants network access after login.
-		$upgrade = !empty($previous['enabled']) && !array_key_exists('allow_direct', $previous)
+		// Replace controllers that do not maintain a separate HTTP capture table.
+		$upgrade = !empty($previous['enabled']) && empty($previous['separate_capture'])
 			&& is_file('/var/run/kontrol-id-access.supervisor.pid');
 		mwexec('/usr/local/etc/rc.d/kontrol_id_access ' . ($upgrade ? 'onerestart' : 'onestart'));
 	} else {

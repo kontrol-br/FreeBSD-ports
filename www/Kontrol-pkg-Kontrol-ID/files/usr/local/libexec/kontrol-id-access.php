@@ -21,6 +21,7 @@ if ($watchdog) {
 	file_put_contents(KID_ACCESS_DIR . '/pending.txt', implode("\n", kontrol_id_access_pending($r['sources'], array())) . "\n");
 	exec('/sbin/pfctl -t KID_ACCESS_AUTH -T replace -f ' . KID_ACCESS_DIR . '/closed.txt 2>/dev/null');
 	exec('/sbin/pfctl -t KID_ACCESS_PENDING -T replace -f ' . KID_ACCESS_DIR . '/pending.txt 2>/dev/null');
+	exec('/sbin/pfctl -t KID_ACCESS_CAPTURE -T replace -f ' . KID_ACCESS_DIR . '/pending.txt 2>/dev/null');
 	@unlink(KID_ACCESS_STATE);
 	exit;
 }
@@ -61,6 +62,7 @@ try {
 		$r = json_decode((string)@file_get_contents(KID_ACCESS_RUNTIME), true);
 		if (empty($r['enabled'])) { break; }
 		$now = time();
+		$devices = kontrol_id_access_devices($r);
 		$neighbors = kontrol_id_access_neighbors();
 		$real_interfaces = array_column($r['interfaces'], 'real');
 		foreach ($lookups as $ip=>$lookup) {
@@ -79,7 +81,7 @@ try {
 			$ip = $row['ip'];
 			$neighbor = $neighbors[$ip] ?? null;
 			$wrong_device = $row['mac'] !== '' && is_array($neighbor) && $neighbor['mac'] !== $row['mac'];
-			if ($wrong_device || (int)$row['expires'] <= $now || !kontrol_id_access_contains($ip, $r['sources'])) {
+			if (isset($devices[$ip]) || $wrong_device || (int)$row['expires'] <= $now || !kontrol_id_access_contains($ip, $r['sources'])) {
 				kontrol_id_access_revoke($ip, false);
 				kid_access_expire($ip, $identities);
 				continue;
@@ -100,7 +102,7 @@ try {
 				WHERE expires_at > " . $now . " AND source IN ('registered-id','winrm','hostname')");
 			if ($rows) { while ($row = $rows->fetchArray(SQLITE3_ASSOC)) {
 				$ip = $row['ip'];
-				if (isset($sessions[$ip]) || isset($revoked[$ip]) || !kontrol_id_access_contains($ip, $r['sources']) ||
+				if (isset($devices[$ip]) || isset($sessions[$ip]) || isset($revoked[$ip]) || !kontrol_id_access_contains($ip, $r['sources']) ||
 					!isset($neighbors[$ip]) || !in_array($neighbors[$ip]['interface'], $real_interfaces, true) ||
 					$row['username'] === '' || strtolower($row['username']) === 'unknown') { continue; }
 				$sessions[$ip] = array('username'=>$row['username'],'backend'=>'Provisioner',
@@ -114,7 +116,7 @@ try {
 			if ($rows) { while ($row=$rows->fetchArray(SQLITE3_ASSOC)) {
 				$ip=$row['ip'];
 				if (count($lookups)>=4) { break; }
-				if (isset($lookups[$ip]) || isset($revoked[$ip]) || !isset($neighbors[$ip]) ||
+				if (isset($devices[$ip]) || isset($lookups[$ip]) || isset($revoked[$ip]) || !isset($neighbors[$ip]) ||
 					!kontrol_id_access_contains($ip,$r['sources']) ||
 					(int)$row['expires']>$now || ($next_lookup[$ip]??0)>$now) { continue; }
 				$process=proc_open(array('/usr/local/libexec/kontrol-identity-helper','--config',KONTROL_ID_CONF,'--lookup',$ip),
@@ -125,11 +127,16 @@ try {
 		}
 		foreach (array_diff(array_keys($previous), array_keys($sessions)) as $ip) { kid_access_expire($ip, $identities); }
 		$ips = array_keys($sessions);
-		/* Close expired flows before allowing new flows. Both tables must be
+		/* Close expired flows before allowing new flows. All tables must be
 		 * installed before reporting a station as authorized to CAPPORT. */
 		$allow_direct = !empty($r['allow_direct']);
+		// Keep devices in PENDING for the direct-egress block. Only their HTTP
+		// capture is bypassed, so the normal proxy redirection can handle them.
+		$pending = kontrol_id_access_pending($r['sources'], $ips);
+		$capture = $devices ? kontrol_id_access_pending($r['sources'], array_merge($ips, array_keys($devices))) : $pending;
 		if (!kid_access_pf('KID_ACCESS_AUTH', $allow_direct ? $ips : array()) ||
-			!kid_access_pf('KID_ACCESS_PENDING', kontrol_id_access_pending($r['sources'], $ips))) {
+			!kid_access_pf('KID_ACCESS_PENDING', $pending) ||
+			!kid_access_pf('KID_ACCESS_CAPTURE', $capture)) {
 			@unlink(KID_ACCESS_STATE);
 			usleep(500000); continue;
 		}
@@ -157,7 +164,7 @@ try {
 			}
 			$stmt->execute();
 		}
-		kontrol_id_atomic_write(KID_ACCESS_STATE, json_encode(array('updated'=>$now,'sessions'=>$sessions)), 0640, 'proxy');
+		kontrol_id_atomic_write(KID_ACCESS_STATE, json_encode(array('updated'=>$now,'sessions'=>$sessions,'devices'=>$devices)), 0640, 'proxy');
 		$previous = $sessions;
 		if ($last_cleanup < $now-60) {
 			$db->exec('DELETE FROM revocations WHERE expires <= ' . $now);
@@ -170,7 +177,11 @@ try {
 	foreach ($lookups as $lookup) { proc_terminate($lookup['process'], SIGKILL); proc_close($lookup['process']); }
 	@unlink(KID_ACCESS_STATE);
 	kid_access_pf('KID_ACCESS_AUTH', array());
-	if (!empty($r['sources'])) { kid_access_pf('KID_ACCESS_PENDING', kontrol_id_access_pending($r['sources'], array())); }
+	if (!empty($r['sources'])) {
+		$closed = kontrol_id_access_pending($r['sources'], array());
+		kid_access_pf('KID_ACCESS_PENDING', $closed);
+		kid_access_pf('KID_ACCESS_CAPTURE', $closed);
+	}
 	foreach (array_keys($previous) as $ip) { kid_access_expire($ip, $identities); }
 	$identities->close(); $db->close();
 }

@@ -611,8 +611,9 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
     if (!mobile && snapshot && !snapshot->devices.empty()) {
         const std::string peer = peercon.getPeerIP();
         const auto device = snapshot->devices.find(peer);
-        if (device != snapshot->devices.end() && !(snapshot->network_enabled &&
-            snapshot->network_scope.requires_identity(peer))) {
+        // A registered appliance uses its policy group even on a captive subnet.
+        // Keep the dedicated mobile listener portal-only.
+        if (device != snapshot->devices.end()) {
             // Wildcard listeners require the accepted socket's local address.
             // Match the proxy address on the selected subnet. Forwarded headers
             // are never evidence of a registered device.
@@ -712,6 +713,7 @@ int kontrol_identity_instance::determineGroup(std::string &user,
 
     int group = -1;
     int device_group = -1;
+    bool user_exception = false;
     std::string source;
     const std::string normalized_user = lower_copy(normalise_auth_username(user));
     if (!normalized_user.empty() && normalized_user != lower_copy(unknown_user)) {
@@ -729,20 +731,19 @@ int kontrol_identity_instance::determineGroup(std::string &user,
             if (group < 0)
                 group = 0;
             source = "banned-user";
-        } else if (check.authrec && check.authrec->user_source == "iot-device") {
-            device_group = check.authrec->filter_group;
-            if (device_group < 0)
-                return -1;
-        } else if (snapshot->exception_users.find(normalized_user) !=
-            snapshot->exception_users.end()) {
-            check.isexception = true;
-            check.isException = true;
-            check.nomitm = true;
-            check.automitm = false;
-            group = get_default(!check.request_header->isProxyRequest) - 1;
-            if (group < 0)
-                group = 0;
-            source = "exception-user";
+        } else {
+            user_exception = snapshot->exception_users.count(normalized_user) != 0;
+            if (check.authrec && check.authrec->user_source == "iot-device") {
+                // Keep the registered group for logging and let IP bans run first.
+                device_group = check.authrec->filter_group;
+                if (device_group < 0)
+                    return -1;
+            } else if (user_exception) {
+                group = get_default(!check.request_header->isProxyRequest) - 1;
+                if (group < 0)
+                    group = 0;
+                source = "exception-user";
+            }
         }
     }
     if (!normalized_user.empty() && normalized_user != lower_copy(unknown_user)) {
@@ -803,6 +804,13 @@ int kontrol_identity_instance::determineGroup(std::string &user,
     if (device_group >= 0) {
         group = device_group;
         source = "iot-device";
+    }
+    if (user_exception && !check.isBlocked && !check.isItNaughty && !check.special_banned_ip) {
+        check.isexception = true;
+        check.isException = true;
+        check.nomitm = true;
+        check.automitm = false;
+        source = "exception-user";
     }
     if (group < 0) {
         const int configured_default = get_default(!check.request_header->isProxyRequest);

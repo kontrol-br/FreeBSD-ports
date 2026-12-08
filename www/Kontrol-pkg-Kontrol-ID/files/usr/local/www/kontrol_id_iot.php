@@ -47,7 +47,9 @@ if (isset($_GET['saved'])) { print_info_box('Device registry saved.', 'success')
 <div class="panel panel-default"><div class="panel-heading"><h2 class="panel-title">Registered devices</h2></div>
 <div class="panel-body">Reserve the device's IPv4 address in DHCP or assign it statically. Registration identifies web traffic that reaches the proxy and applies the selected policy group.
 Devices without proxy or PAC support need transparent interception on their network. In explicit mode, the registration applies only to connections the device sends to the proxy.
-Firewall rules and Access Portal requirements still apply.</div>
+Active devices on the selected interface skip WinRM and Access Portal login on the standard proxy.
+Group policies and firewall restrictions still apply. Registration does not grant direct Internet access.
+The dedicated mobile proxy still requires portal login.</div>
 <div class="table-responsive"><table class="table table-striped table-condensed">
 <thead><tr><th>Device ID</th><th>Reserved IPv4</th><th>Interface / VLAN</th><th>Policy group</th><th>Description</th><th>Status</th><th>Actions</th></tr></thead><tbody>
 <?php if (!$rows): ?><tr><td colspan="7">No devices registered.</td></tr><?php endif; ?>
