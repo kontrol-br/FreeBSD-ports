@@ -16,6 +16,8 @@ www/kontrol_id_capport.php
 etc/rc.d/kontrol_id_winbind
 pkg/kontrol_id.inc
 pkg/kontrol_id_station_identity.inc
+pkg/kontrol_id_certificates.inc
+libexec/kontrol-id-certificates.php
 pkg/kontrol-id-ca-linux.py.template
 pkg/kontrol_id.xml
 pkg/kontrol_id_sync.xml

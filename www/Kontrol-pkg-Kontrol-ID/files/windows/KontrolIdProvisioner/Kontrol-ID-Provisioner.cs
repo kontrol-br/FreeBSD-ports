@@ -23,9 +23,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("Kontrol")]
 [assembly: AssemblyProduct("Kontrol-ID Provisioner")]
 [assembly: AssemblyCopyright("Copyright © 2016-2026 Kontrol Tecnologia EPP")]
-[assembly: AssemblyVersion("0.5.0.99")]
-[assembly: AssemblyFileVersion("0.5.0.99")]
-[assembly: AssemblyInformationalVersion("0.5.0.99")]
+[assembly: AssemblyVersion("0.6.0.103")]
+[assembly: AssemblyFileVersion("0.6.0.103")]
+[assembly: AssemblyInformationalVersion("0.6.0.103")]
 
 namespace Kontrol.Identity.Provisioner
 {
@@ -49,6 +49,8 @@ namespace Kontrol.Identity.Provisioner
         private readonly TextBox stationComment = new TextBox();
         private readonly TextBox log = new TextBox();
         private readonly Button install = new ActionButton(true);
+        private readonly Label validity = new Label();
+        private readonly Button renew = new ActionButton(false);
         private readonly Button remove = new ActionButton(false);
         private readonly Label packageStatus = new Label();
         private readonly Label stationStatus = new Label();
@@ -69,7 +71,8 @@ namespace Kontrol.Identity.Provisioner
             appliance.TextChanged += (s, e) => UpdateActionState();
             username.TextChanged += (s, e) => UpdateActionState();
             password.TextChanged += (s, e) => UpdateActionState();
-            install.Click += async (s, e) => await InstallAsync();
+            install.Click += async (s, e) => await InstallAsync(false);
+            renew.Click += async (s, e) => await InstallAsync(true);
             remove.Click += async (s, e) => await RemoveAsync();
 
             RefreshStationState();
@@ -180,6 +183,22 @@ namespace Kontrol.Identity.Provisioner
                 stationStatus.Text = stationConfigured
                     ? "● Estação configurada" + (String.IsNullOrWhiteSpace(configuredAppliance) ? "" : " para " + configuredAppliance)
                     : "○ Estação ainda não configurada";
+                renew.Visible = stationConfigured;
+                validity.Visible = stationConfigured;
+                if (stationConfigured) {
+                    using (var current = FindCertificate(StoreName.My, Convert.ToString(key.GetValue("ServerCertificateThumbprint", "")), "SHA1")) {
+                        validity.Text = "Certificado não localizado. Verifique o cadastro.";
+                        validity.ForeColor = Accent;
+                        if (current != null) {
+                            int days = (int)Math.Ceiling((current.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays);
+                            validity.Text = "WinRM   " + current.NotBefore.ToString("dd/MM/yyyy") + " a " +
+                                current.NotAfter.ToString("dd/MM/yyyy") + (days <= 0 ? "  ·  Vencido" : "  ·  " + days + " dias restantes");
+                            validity.ForeColor = days <= 180 ? Accent : Muted;
+                        }
+                        if (key.GetValue("PendingServerThumbprint") != null)
+                            validity.Text = "Confirmação pendente. Repita a renovação.";
+                    }
+                }
                 stationStatus.ForeColor = stationConfigured && !SystemInformation.HighContrast ? Color.FromArgb(28, 113, 62) : Muted;
             }
             UpdateActionState();
@@ -198,6 +217,7 @@ namespace Kontrol.Identity.Provisioner
             install.Enabled = !busy && packageConfiguration != null && ApplianceReady() &&
                 !String.IsNullOrWhiteSpace(username.Text) && password.TextLength > 0;
             remove.Enabled = !busy && stationConfigured;
+            renew.Enabled = stationConfigured && install.Enabled;
             stationId.Enabled = !busy;
             stationComment.Enabled = !busy;
             UseWaitCursor = busy;
@@ -208,10 +228,17 @@ namespace Kontrol.Identity.Provisioner
             return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
         }
 
-        private async Task InstallAsync()
+        private async Task InstallAsync(bool renewOnly)
         {
             string registeredIdentity = stationId.Text.Trim().ToLowerInvariant();
             string stationDescription = stationComment.Text.Trim();
+            if (renewOnly) {
+                using (var state = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
+                    if (state == null) return;
+                    registeredIdentity = Convert.ToString(state.GetValue("RegisteredId", ""));
+                    stationDescription = Convert.ToString(state.GetValue("StationComment", ""));
+                }
+            }
             if ((registeredIdentity.Length > 0 &&
                 (!System.Text.RegularExpressions.Regex.IsMatch(registeredIdentity, "^[a-z0-9][a-z0-9._-]{0,63}$") ||
                 registeredIdentity == "unknown" || registeredIdentity == "anonymous")) ||
@@ -248,14 +275,15 @@ namespace Kontrol.Identity.Provisioner
                         registeredIdentity, stationDescription));
                 administratorPassword = null;
                 await Task.Run(() => Provision(baseUri, authorization.Code, authorization.Verifier,
-                    trustCa.Thumbprint, authorization.ServerFingerprint, registeredIdentity, stationDescription));
+                    trustCa.Thumbprint, authorization.ServerFingerprint, registeredIdentity, stationDescription, renewOnly));
                 RefreshStationState();
                 packageStatus.Text = "Autorização consumida com segurança. Nenhum manifesto ou credencial foi salvo no disco.";
                 packageStatus.ForeColor = SystemInformation.HighContrast ? Muted : Color.FromArgb(28, 113, 62);
                 Append("Concluído. A estação está pronta para identificação automática.");
-                MessageBox.Show("A configuração do Kontrol-ID foi concluída.", Text,
+                MessageBox.Show(renewOnly ? "Certificado renovado e validado pelo Kontrol-ID." : "A configuração do Kontrol-ID foi concluída.", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             } catch (Exception ex) {
+                RefreshStationState();
                 Append("ERRO: " + ex.Message);
                 MessageBox.Show(ex.Message, "Falha na configuração", MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
@@ -320,6 +348,14 @@ namespace Kontrol.Identity.Provisioner
                 { "registeredId", registeredIdentity }, { "stationComment", stationDescription }
             };
             AddRenewalProof(authorizationRequest, hostname, fqdn, registeredIdentity, stationDescription, challenge);
+            using (var state = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
+                string pending = state == null ? "" : state.GetValue("PendingServerThumbprint") as string;
+                if (!String.IsNullOrEmpty(pending)) {
+                    var proof = new Dictionary<string,object>();
+                    AddRenewalProof(proof, hostname, fqdn, registeredIdentity, stationDescription, challenge, pending);
+                    authorizationRequest["recoveryProof"] = proof;
+                }
+            }
             string requestBody = serializer.Serialize(authorizationRequest);
             Uri endpoint = new Uri(baseUri.ToString().TrimEnd('/') + "/kontrol_id_api_authorize.php");
             string responseBody = PostTrustedJson(endpoint, requestBody, trustCaThumbprint);
@@ -330,6 +366,8 @@ namespace Kontrol.Identity.Provisioner
             if (GetString(response, "registeredId", "") != registeredIdentity ||
                 GetString(response, "stationComment", "") != stationDescription)
                 throw new InvalidOperationException("O Kontrol não confirmou o ID e o comentário. Atualize o pacote Kontrol-ID antes de configurar a estação.");
+            if (authorizationRequest.ContainsKey("renewalCertificate") && !response.ContainsKey("twoPhaseRenewal"))
+                throw new InvalidOperationException("Atualize o Kontrol-ID para renovar com verificação do WinRM.");
             string code = GetRequiredString(response, "authorizationCode");
             string fingerprint = NormalizeThumbprint(GetRequiredString(response, "serverCertificateSha256"));
             if (!System.Text.RegularExpressions.Regex.IsMatch(code, "^[A-Za-z0-9_-]{43}$") ||
@@ -356,10 +394,9 @@ namespace Kontrol.Identity.Provisioner
         }
 
         private static void AddRenewalProof(Dictionary<string, object> request, string hostname, string fqdn,
-            string registeredIdentity, string stationDescription, string challenge)
+            string registeredIdentity, string stationDescription, string challenge, string thumbprint = "")
         {
-            string thumbprint = "";
-            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
+            if (String.IsNullOrEmpty(thumbprint)) using (RegistryKey key = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
                 if (key != null) thumbprint = Convert.ToString(key.GetValue("ServerCertificateThumbprint", ""));
             }
             if (String.IsNullOrWhiteSpace(thumbprint)) return;
@@ -398,19 +435,106 @@ namespace Kontrol.Identity.Provisioner
             log.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + message + Environment.NewLine);
         }
 
+        private sealed class RenewalRejected : InvalidOperationException
+        {
+            internal RenewalRejected(string message) : base(message) { }
+        }
+
+        private static void ChangeListener(string from, string to, int port)
+        {
+            if (NormalizeThumbprint(from).Length != 40 || NormalizeThumbprint(to).Length != 40)
+                throw new InvalidOperationException("Certificado do WinRM inválido.");
+            // Only update the existing managed binding. Keep its port, firewall,
+            // local account, password and client mapping unchanged.
+            string script = @"
+$ErrorActionPreference='Stop'
+try {
+ $listener=@(Get-ChildItem WSMan:\localhost\Listener | Where-Object {
+    $_.Keys -contains 'Transport=HTTPS' -and
+    (Get-Item -LiteralPath ($_.PSPath+'\Port')).Value -eq 'PORTNUMBER' -and
+    (Get-Item -LiteralPath ($_.PSPath+'\CertificateThumbprint')).Value -eq 'OLDTHUMB'
+ })
+ if($listener.Count -ne 1){throw 'Listener not found'}
+ $path=$listener[0].PSPath+'\CertificateThumbprint'
+ Set-Item -LiteralPath $path -Value 'NEWTHUMB' -Force
+ if ((Get-Item -LiteralPath $path).Value -ne 'NEWTHUMB'){throw 'Listener not updated'}
+} catch {exit 1}
+exit 0
+".Replace("PORTNUMBER",port.ToString()).Replace("OLDTHUMB",NormalizeThumbprint(from)).Replace("NEWTHUMB",NormalizeThumbprint(to));
+            RunProcess("powershell.exe","-NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(script)),null,true);
+        }
+
+        private enum Verification { Confirmed, Rejected, Unavailable }
+
+        private Verification VerifyWinRm(Uri endpoint, string ca, string token)
+        {
+            var serializer = new JavaScriptSerializer();
+            string body = serializer.Serialize(new { confirmRenewal = token });
+            Append("Verificando a consulta WMI pelo WinRM a partir do Kontrol...");
+            for (int attempt = 0; attempt < 3; attempt++) {
+                System.Threading.Thread.Sleep(700 * (attempt + 1));
+                try {
+                    var reply = serializer.Deserialize<Dictionary<string,object>>(PostTrustedJson(endpoint,body,ca));
+                    if (Object.Equals(reply["confirmed"], true)) return Verification.Confirmed;
+                } catch (RenewalRejected) {
+                    if (attempt == 2) return Verification.Rejected;
+                } catch (Exception) {
+                    // A lost response can be retried with the same confirmation token.
+                }
+            }
+            return Verification.Unavailable;
+        }
+
+        private void ActivateRenewal(Uri endpoint, string ca, string token, string oldThumb,
+            X509Certificate2 issued, string sha256, int port, string id, string comment, string interrupted)
+        {
+            using (RegistryKey state = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath,true)) {
+                if (state == null || StationAccount.CheckOwner(state) == null ||
+                    !String.Equals(oldThumb, state.GetValue("ServerCertificateThumbprint") as string, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("O cadastro local mudou. Reabra o Provisioner.");
+                if (!String.IsNullOrEmpty(interrupted) && !String.Equals(oldThumb,interrupted,StringComparison.OrdinalIgnoreCase)) {
+                    try { ChangeListener(interrupted,oldThumb,port); }
+                    catch (InvalidOperationException) { ChangeListener(oldThumb,oldThumb,port); }
+                }
+                state.SetValue("PendingServerThumbprint", issued.Thumbprint);
+                ChangeListener(oldThumb,issued.Thumbprint,port);
+                Verification result = VerifyWinRm(endpoint,ca,token);
+                if (result == Verification.Rejected) {
+                    ChangeListener(issued.Thumbprint,oldThumb,port);
+                    state.DeleteValue("PendingServerThumbprint",false);
+                    RemoveCertificate(StoreName.My,issued.Thumbprint);
+                    throw new InvalidOperationException("O Kontrol não confirmou o acesso WMI pelo WinRM. O certificado anterior foi restaurado. Verifique a conectividade e use Autorizar e configurar para reparar as permissões.");
+                }
+                if (result != Verification.Confirmed)
+                    throw new InvalidOperationException("Confirmação indisponível. Os dois certificados foram preservados. Verifique a rede e repita a renovação.");
+                state.SetValue("ServerCertificateThumbprint",issued.Thumbprint);
+                state.SetValue("ServerCertificateSha256",sha256);
+                state.SetValue("RegisteredId",id);
+                state.SetValue("StationComment",comment);
+                state.DeleteValue("PendingServerThumbprint",false);
+                RemoveCertificate(StoreName.My,oldThumb);
+                if (!String.IsNullOrEmpty(interrupted) && interrupted != oldThumb)
+                    RemoveCertificate(StoreName.My,interrupted);
+            }
+            Append("Renovação confirmada. Validade até " + issued.NotAfter.ToString("dd/MM/yyyy") + ".");
+        }
+
         private void Provision(Uri baseUri, string authorizationCode, string codeVerifier,
-            string trustCaThumbprint, string serverFingerprint, string registeredIdentity, string stationDescription)
+            string trustCaThumbprint, string serverFingerprint, string registeredIdentity, string stationDescription, bool renewOnly)
         {
             string host = Environment.MachineName.ToLowerInvariant();
             string fqdn = GetFqdn().ToLowerInvariant();
             string previousServerThumbprint = "";
             string previousCaThumbprint = "";
             string previousIssuerThumbprint = "";
+            string interrupted = "";
             string expectedSid;
             using (RegistryKey previous = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath)) {
                 expectedSid = StationAccount.CheckOwner(previous);
                 if (previous != null) {
                     previousServerThumbprint = Convert.ToString(previous.GetValue("ServerCertificateThumbprint", ""));
+                    interrupted = Convert.ToString(previous.GetValue("PendingServerThumbprint", ""));
                     previousCaThumbprint = Convert.ToString(previous.GetValue("CaCertificateThumbprint", ""));
                     previousIssuerThumbprint = Convert.ToString(previous.GetValue("IssuerThumbprint", ""));
                 }
@@ -431,6 +555,7 @@ namespace Kontrol.Identity.Provisioner
                 string requestBody = serializer.Serialize(new Dictionary<string, object> {
                     { "authorizationCode", authorizationCode }, { "codeVerifier", codeVerifier },
                     { "hostname", host }, { "fqdn", fqdn }, { "csr", csr },
+                    { "twoPhaseRenewal", true }, { "renewOnly", renewOnly }, { "verifySetup", true },
                     { "registeredId", registeredIdentity }, { "stationComment", stationDescription }
                 });
                 Uri endpoint = new Uri(baseUri.ToString().TrimEnd('/') + "/kontrol_id_enrollment.php");
@@ -443,6 +568,9 @@ namespace Kontrol.Identity.Provisioner
                     GetString(response, "stationComment", "") != stationDescription)
                     throw new InvalidOperationException("O Kontrol retornou dados de identificação diferentes dos autorizados.");
 
+                string token = GetString(response, "renewalToken", "");
+                if (renewOnly && token.Length != 64)
+                    throw new InvalidOperationException("Cadastro anterior indisponível. Verifique a inscrição da estação.");
                 string caPem = GetRequiredString(response, "caPem");
                 string serverPem = GetRequiredString(response, "serverCertificatePem");
                 string serverSha256 = NormalizeThumbprint(GetRequiredString(response, "serverCertificateSha256"));
@@ -459,6 +587,16 @@ namespace Kontrol.Identity.Provisioner
                 if (!String.Equals(NormalizeThumbprint(caCertificate.Thumbprint),
                     NormalizeThumbprint(trustCaThumbprint), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("A API retornou uma CA diferente da CA incorporada no Provisioner.");
+                if (token.Length != 0) {
+                    if (!String.Equals(previousIssuerThumbprint, issuer, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("A CA foi alterada. Faça a migração da CA antes de renovar.");
+                    if (!renewOnly) {
+                        if (String.IsNullOrEmpty(previousServerThumbprint) || !String.IsNullOrEmpty(interrupted))
+                            throw new InvalidOperationException("Conclua a renovação pendente antes de reconfigurar.");
+                        ConfigureWinRm(baseUri, host, previousServerThumbprint, clientSubject, issuer,
+                            previousIssuerThumbprint, resourceUri, account, expectedSid, winrmPort);
+                    }
+                }
                 AddCertificate(StoreName.Root, caCertificate);
                 string certPath = Path.Combine(working, "station.cer");
                 File.WriteAllText(certPath, serverPem, Encoding.ASCII);
@@ -468,9 +606,14 @@ namespace Kontrol.Identity.Provisioner
                     throw new InvalidOperationException("O certificado da estação não foi associado à chave privada.");
                 }
 
+                if (token.Length != 0) {
+                    ActivateRenewal(endpoint,trustCaThumbprint,token,previousServerThumbprint,serverCertificate,
+                        serverSha256,winrmPort,registeredIdentity,stationDescription,interrupted);
+                    return;
+                }
+
                 // Persist the rollback manifest before changing WinRM or the local account.
                 // If a later step fails, the Remove button can still unwind partial state.
-                string password = NativeMethods.GeneratePassword(40);
                 using (RegistryKey key = Registry.LocalMachine.CreateSubKey(StationAccount.StatePath)) {
                     key.SetValue("ServerCertificateThumbprint", serverCertificate.Thumbprint, RegistryValueKind.String);
                     key.SetValue("ServerCertificateSha256", serverSha256, RegistryValueKind.String);
@@ -485,23 +628,9 @@ namespace Kontrol.Identity.Provisioner
                     key.SetValue("TrustCaThumbprint", trustCaThumbprint, RegistryValueKind.String);
                     key.SetValue("RegisteredId", GetString(response, "registeredId", ""), RegistryValueKind.String);
                     key.SetValue("StationComment", GetString(response, "stationComment", ""), RegistryValueKind.String);
-                    Append("Configurando a conta local KontrolIdentity, sem logon interativo ou RDP...");
-                    NativeMethods.CreateOrUpdateLocalUser(account, password, expectedSid, key);
                 }
-                NativeMethods.AddDenyInteractiveRights(account);
-                NativeMethods.AddToRemoteManagementUsers(account);
-
-                string[] applianceAddresses = ResolveAddresses(baseUri.DnsSafeHost);
-                Append("Configurando WinRM HTTPS e firewall restrito ao Kontrol...");
-                string script = BuildWinRmScript(host, serverCertificate.Thumbprint, clientSubject, issuer, previousIssuerThumbprint,
-                    resourceUri, account, password, winrmPort, applianceAddresses);
-                RunProcess("powershell.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -",
-                    script, true);
-
-                using (RegistryKey state = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath, true))
-                    StationAccount.UpdateSignInTile(state, false);
-                Append("KontrolIdentity removida da tela de entrada. A conta continua em Usuários Locais.");
-                RemovePriorStationCertificates(serverCertificate.Thumbprint, caCertificate.Subject);
+                ConfigureWinRm(baseUri, host, serverCertificate.Thumbprint, clientSubject, issuer,
+                    previousIssuerThumbprint, resourceUri, account, expectedSid, winrmPort);
                 if (!String.IsNullOrWhiteSpace(previousServerThumbprint) &&
                     !String.Equals(NormalizeThumbprint(previousServerThumbprint), NormalizeThumbprint(serverCertificate.Thumbprint), StringComparison.OrdinalIgnoreCase))
                     RemoveCertificate(StoreName.My, previousServerThumbprint);
@@ -510,9 +639,37 @@ namespace Kontrol.Identity.Provisioner
                     RemoveCertificate(StoreName.Root, previousCaThumbprint);
 
                 Append("A chave privada permaneceu no repositório LocalMachine e não é exportável.");
+                string setupToken = GetString(response, "setupVerificationToken", "");
+                if (setupToken.Length == 64 && VerifyWinRm(endpoint, trustCaThumbprint, setupToken) != Verification.Confirmed)
+                    throw new InvalidOperationException("Estação cadastrada, mas o Kontrol não confirmou a leitura WMI pelo WinRM. Verifique a rede e as permissões. Se acabou de remover e reinstalar, reinicie o Windows e use Autorizar e configurar.");
             } finally {
                 try { Directory.Delete(working, true); } catch { }
             }
+        }
+
+        // A deliberate full setup can repair the account, mapping and firewall.
+        // Certificate-only renewal must leave these and the password untouched.
+        private void ConfigureWinRm(Uri baseUri, string host, string listenerThumbprint, string clientSubject,
+            string issuer, string previousIssuerThumbprint, string resourceUri, string account, string expectedSid, int winrmPort)
+        {
+            string password = NativeMethods.GeneratePassword(40);
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath, true)) {
+                Append("Configurando a conta local KontrolIdentity, sem logon interativo ou RDP...");
+                NativeMethods.CreateOrUpdateLocalUser(account, password, expectedSid, key);
+            }
+            NativeMethods.AddDenyInteractiveRights(account);
+            NativeMethods.EnsureWinRmGroups(account);
+
+            string[] applianceAddresses = ResolveAddresses(baseUri.DnsSafeHost);
+            Append("Configurando WinRM HTTPS e firewall restrito ao Kontrol...");
+            string script = BuildWinRmScript(host, listenerThumbprint, clientSubject, issuer, previousIssuerThumbprint,
+                resourceUri, account, password, winrmPort, applianceAddresses);
+            RunProcess("powershell.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -",
+                script, true);
+
+            using (RegistryKey state = Registry.LocalMachine.OpenSubKey(StationAccount.StatePath, true))
+                StationAccount.UpdateSignInTile(state, false);
+            Append("KontrolIdentity removida da tela de entrada. A conta continua em Usuários Locais.");
         }
 
         private void RemoveProvisioning()
@@ -715,6 +872,8 @@ namespace Kontrol.Identity.Provisioner
                                 throw new InvalidOperationException("Usuário ou senha inválidos.");
                             if (response.StatusCode == HttpStatusCode.Conflict) {
                                 var conflict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(responseText);
+                                if (GetString(conflict,"errorCode","") == "renewal_not_confirmed")
+                                    throw new RenewalRejected("O Kontrol não confirmou o WinRM.");
                                 throw new InvalidOperationException(GetString(conflict, "error", "Este ID já está em uso por outra estação."));
                             }
                             throw new InvalidOperationException("Kontrol respondeu HTTP " +
@@ -768,8 +927,9 @@ namespace Kontrol.Identity.Provisioner
                 "if ($updated.ReturnValue -ne 0) { throw \"WMI SetSD falhou ($($updated.ReturnValue)).\" }\n" +
                 "$rule=Get-NetFirewallRule -DisplayName 'Kontrol-ID WinRM HTTPS' -ErrorAction SilentlyContinue\n" +
                 "if ($rule) { Remove-NetFirewallRule -DisplayName 'Kontrol-ID WinRM HTTPS' }\n" +
-                "New-NetFirewallRule -DisplayName 'Kontrol-ID WinRM HTTPS' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -RemoteAddress $remote -Profile Any | Out-Null\n" +
-                "Restart-Service -Name WinRM\n";
+                // WSMan changes take effect live. Confirm them from the appliance
+                // instead of interrupting other sessions with Restart-Service.
+                "New-NetFirewallRule -DisplayName 'Kontrol-ID WinRM HTTPS' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -RemoteAddress $remote -Profile Any | Out-Null\n";
         }
 
         private static string BuildRemovalScript(string certThumb, string subject, string resource, string issuer, string accountSid)
@@ -831,18 +991,6 @@ namespace Kontrol.Identity.Provisioner
                     } catch (CryptographicException) { }
                     if (privateKey != null) privateKey.Dispose();
                 }
-            }
-        }
-
-        private static void RemovePriorStationCertificates(string currentThumbprint, string issuerName)
-        {
-            using (var store = new X509Store(StoreName.My, StoreLocation.LocalMachine)) {
-                store.Open(OpenFlags.ReadOnly);
-                var stale = store.Certificates.Cast<X509Certificate2>().Where(cert =>
-                    !String.Equals(NormalizeThumbprint(cert.Thumbprint), NormalizeThumbprint(currentThumbprint), StringComparison.OrdinalIgnoreCase) &&
-                    String.Equals(cert.Issuer, issuerName, StringComparison.OrdinalIgnoreCase)).Select(cert => cert.Thumbprint).ToArray();
-                store.Close();
-                foreach (string thumbprint in stale) RemoveCertificate(StoreName.My, thumbprint);
             }
         }
 
@@ -1070,14 +1218,24 @@ namespace Kontrol.Identity.Provisioner
             } finally { Marshal.FreeHGlobal(buffer); }
         }
 
-        public static void AddToRemoteManagementUsers(string username)
+        // NetUserAdd does not explicitly join Users. Some workgroup machines
+        // lack the default Authenticated Users membership there. On those,
+        // WinRM accepts the certificate but WMI Connect returns 0x80338106.
+        internal static string[] WinRmGroupSids()
         {
-            string translated = new SecurityIdentifier("S-1-5-32-580").Translate(typeof(NTAccount)).Value;
-            string group = translated.Contains("\\") ? translated.Substring(translated.IndexOf('\\') + 1) : translated;
+            return new[] { "S-1-5-32-545", "S-1-5-32-580" }; // Users, Remote Management Users
+        }
+
+        public static void EnsureWinRmGroups(string username)
+        {
             var member = new LOCALGROUP_MEMBERS_INFO_3 { domainandname = Environment.MachineName + "\\" + username };
-            int result = NetLocalGroupAddMembers(null, group, 3, ref member, 1);
-            if (result != NERR_Success && result != 1378)
-                throw new InvalidOperationException("Não foi possível restringir a conta ao grupo de gerenciamento remoto (" + result + ").");
+            foreach (string sid in WinRmGroupSids()) {
+                string translated = new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value;
+                string group = translated.Substring(translated.LastIndexOf('\\') + 1);
+                int result = NetLocalGroupAddMembers(null, group, 3, ref member, 1);
+                if (result != NERR_Success && result != 1378) // ERROR_MEMBER_IN_ALIAS
+                    throw new InvalidOperationException("Não foi possível incluir a conta técnica em " + group + " (" + result + ").");
+            }
         }
 
         public static void AddDenyInteractiveRights(string username)

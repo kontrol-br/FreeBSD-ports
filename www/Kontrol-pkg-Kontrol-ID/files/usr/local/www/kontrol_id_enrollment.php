@@ -29,6 +29,32 @@ if (!is_array($request)) {
 	kontrol_id_api_response(400, array('ok' => false, 'error' => 'Invalid JSON'));
 }
 
+$remote_ip = $_SERVER['REMOTE_ADDR'] ?? '';
+if (filter_var($remote_ip, FILTER_VALIDATE_IP) === false) {
+	kontrol_id_api_response(400, array('ok' => false, 'error' => 'Invalid source address'));
+}
+kontrol_id_ensure_storage();
+$db = new SQLite3(KONTROL_ID_DB);
+$db->busyTimeout(1000);
+if (isset($request['confirmRenewal'])) {
+	try {
+		$changed = kontrol_id_station_confirm($db, $request['confirmRenewal'], $remote_ip,
+			'kontrol_id_verify_winrm', static function() {
+				kontrol_id_station_change_lock();
+				config_read_file(true, false);
+			});
+		if ($changed) {
+			kontrol_id_station_save_metadata($db);
+			write_config('Kontrol-ID verified the renewed station certificate via WinRM: ' . $remote_ip);
+		}
+		kontrol_id_api_response(200, ['ok'=>true,'confirmed'=>true]);
+	} catch (DomainException $error) {
+		kontrol_id_api_response(409, ['ok'=>false,'errorCode'=>'renewal_not_confirmed',
+			'error'=>'Não foi possível validar o novo certificado pelo WinRM. Verifique a inscrição e a conectividade.']);
+	} catch (Throwable $error) {
+		kontrol_id_api_response(503, ['ok'=>false,'error'=>'Não foi possível confirmar a renovação.']);
+	}
+}
 $hostname = strtolower(trim($request['hostname'] ?? ''));
 $fqdn = strtolower(trim($request['fqdn'] ?? ''));
 if (!preg_match('/^[a-z0-9][a-z0-9-]{0,62}$/', $hostname)) {
@@ -38,13 +64,6 @@ if (!empty($fqdn) && !preg_match('/^[a-z0-9][a-z0-9.-]{0,252}$/', $fqdn)) {
 	kontrol_id_api_response(400, array('ok' => false, 'error' => 'Invalid FQDN'));
 }
 
-$remote_ip = $_SERVER['REMOTE_ADDR'] ?? '';
-if (filter_var($remote_ip, FILTER_VALIDATE_IP) === false) {
-	kontrol_id_api_response(400, array('ok' => false, 'error' => 'Invalid source address'));
-}
-kontrol_id_ensure_storage();
-$db = new SQLite3(KONTROL_ID_DB);
-$db->busyTimeout(1000);
 $cutoff = time() - 300;
 $stmt = $db->prepare('SELECT COUNT(*) FROM auth_attempts WHERE ip=:ip AND attempted_at>:cutoff AND success=0');
 $stmt->bindValue(':ip', $remote_ip, SQLITE3_TEXT);
@@ -115,6 +134,12 @@ if (!$legacy_token && (isset($request['registeredId']) || isset($request['statio
 	}
 }
 
+if ($previous_fingerprint !== '' && ($request['twoPhaseRenewal'] ?? false) !== true) {
+	kontrol_id_api_response(409, ['ok'=>false,'error'=>'Baixe o Provisioner atualizado para renovar o certificado.']);
+}
+if (($request['renewOnly'] ?? false) && $previous_fingerprint === '') {
+	kontrol_id_api_response(409, ['ok'=>false,'error'=>'Inscrição indisponível. Autorize um novo cadastro.']);
+}
 $csr_pem = $request['csr'] ?? '';
 if (!is_string($csr_pem) || strlen($csr_pem) > 32768 || strpos($csr_pem, 'CERTIFICATE REQUEST') === false) {
 	$db->close();
@@ -140,8 +165,13 @@ if (!empty($fqdn) && $fqdn !== $hostname) {
 	$san[] = 'DNS:' . $fqdn;
 }
 $san[] = 'IP:' . $remote_ip;
-$certificate = csr_sign($csr_pem, $ca, 825, 'server', implode(', ', $san), 'sha256');
-if (empty($certificate)) {
+try { $days = kontrol_id_winrm_lifetime($ca); }
+catch (Throwable $e) {
+	kontrol_id_api_response(503, ['ok'=>false,'error'=>'Verifique a validade da CA do Kontrol-ID.']);
+}
+$certificate = csr_sign($csr_pem, $ca, $days, 'server', implode(', ', $san), 'sha256');
+if (empty($certificate) || ($until = (int)(openssl_x509_parse($certificate)['validTo_time_t'] ?? 0)) <= time() ||
+	$until > kontrol_id_cert_expiry($ca)) {
 	$db->close();
 	kontrol_id_api_response(500, array('ok' => false, 'error' => 'Unable to sign station certificate'));
 }
@@ -155,14 +185,24 @@ if (empty($client['crt'])) {
 	kontrol_id_api_response(500, array('ok' => false, 'error' => 'Kontrol-ID client certificate is unavailable'));
 }
 
+$renewal_token = '';
+$setup_token = '';
 $cert_sha256 = strtoupper(openssl_x509_fingerprint($certificate, 'sha256'));
 try {
 	if (!$db->exec('BEGIN IMMEDIATE')) { throw new RuntimeException('Station database is busy.'); }
-	kontrol_id_station_store($db, array_merge($metadata, array(
-		'cert_sha256' => $cert_sha256, 'ip' => $remote_ip, 'hostname' => $hostname, 'fqdn' => $fqdn
-	)), $previous_fingerprint);
-	$db->exec('COMMIT');
-	kontrol_id_station_save_metadata($db);
+	$station = array_merge($metadata, [
+		'cert_sha256'=>$cert_sha256,'ip'=>$remote_ip,'hostname'=>$hostname,'fqdn'=>$fqdn,'cert_until'=>$until
+	]);
+	if ($previous_fingerprint !== '') {
+		$renewal_token = kontrol_id_station_stage($db, $previous_fingerprint, $station);
+	} else {
+		kontrol_id_station_store($db, $station);
+		if (!$legacy_token && ($request['verifySetup'] ?? false) === true) {
+			$setup_token = kontrol_id_station_stage($db, $cert_sha256, $station);
+		}
+	}
+	if (!$db->exec('COMMIT')) { throw new RuntimeException('Cannot commit station data.'); }
+	if ($renewal_token === '') { kontrol_id_station_save_metadata($db); }
 } catch (DomainException $error) {
 	$db->exec('ROLLBACK');
 	$db->close();
@@ -179,7 +219,7 @@ $db->close();
 if ($legacy_token) {
 	kontrol_id_consume_token();
 }
-write_config('Kontrol-ID station enrolled: ' . $hostname . ' (' . $remote_ip . ')');
+write_config(($renewal_token === '' ? 'Kontrol-ID station enrolled: ' : 'Kontrol-ID station certificate issued, pending WinRM verification: ') . $hostname . ' (' . $remote_ip . ')');
 
 $client_parsed = openssl_x509_parse(base64_decode($client['crt']));
 $client_cn = $client_parsed['subject']['CN'] ?? '';
@@ -196,6 +236,9 @@ kontrol_id_api_response(200, array(
 	'stationComment' => $metadata['station_comment'],
 	'caPem' => $ca_pem,
 	'serverCertificatePem' => $certificate,
+	'renewalToken' => $renewal_token,
+	'setupVerificationToken' => $setup_token,
+	'certificateExpiresAt' => $until,
 	'serverCertificateSha256' => $cert_sha256,
 	'clientCertificateSubject' => $client_subject,
 	'clientCertificateIssuerThumbprint' => $issuer_thumbprint,

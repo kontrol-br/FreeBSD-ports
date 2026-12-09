@@ -88,6 +88,9 @@ try {
 		throw new InvalidArgumentException('O ID não pode ser igual à identidade configurada para usuários desconhecidos.');
 	}
 	$previous_fingerprint = kontrol_id_station_renewal_proof($db, $request, $hostname, $fqdn, $metadata, $challenge);
+	if ($previous_fingerprint === '' && is_array($request['recoveryProof'] ?? null)) {
+		$previous_fingerprint = kontrol_id_station_renewal_proof($db, $request['recoveryProof'], $hostname, $fqdn, $metadata, $challenge);
+	}
 } catch (InvalidArgumentException $error) {
 	$db->close();
 	kontrol_id_api_authorize_response(400, array('ok' => false, 'error' => $error->getMessage()));
@@ -134,6 +137,7 @@ log_auth_event(LOG_AUTH_EVENT_LOGIN, cleanup_invalid_username($username),
 	$remote_ip . ' authorized Kontrol-ID enrollment for ' . $hostname);
 kontrol_id_api_authorize_response(200, array(
 	'ok' => true,
+	'twoPhaseRenewal' => true,
 	'authorizationCode' => $code,
 	'registeredId' => $metadata['registered_id'],
 	'stationComment' => $metadata['station_comment'],

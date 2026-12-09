@@ -39,7 +39,7 @@ function api_enroll($host,$id,$comment,array $authorization){
 	$key=openssl_pkey_new(array('private_key_bits'=>2048));
 	$csr=openssl_csr_new(array('commonName'=>$host),$key);openssl_csr_export($csr,$pem);
 	list($status,$response)=api_call('kontrol_id_enrollment.php',array('authorizationCode'=>$authorization[1]['authorizationCode'],
-		'codeVerifier'=>$authorization[2],'hostname'=>$host,'fqdn'=>'','csr'=>$pem,'registeredId'=>$id,'stationComment'=>$comment));
+		'codeVerifier'=>$authorization[2],'hostname'=>$host,'fqdn'=>'','csr'=>$pem,'twoPhaseRenewal'=>true,'registeredId'=>$id,'stationComment'=>$comment));
 	if($status===200){$test_created[]=$response['serverCertificateSha256'];}
 	return array($status,$response,$key);
 }
@@ -65,8 +65,9 @@ try{
 	$renew=api_authorize($host,$id,'PC de vendas atualizado',array('certificate'=>$station[1]['serverCertificatePem'],'key'=>$station[2]));
 	api_check($renew[0]===200,'same station can authorize certificate renewal');
 	$renewed=api_enroll($host,$id,'PC de vendas atualizado',$renew);
-	api_check($renewed[0]===200&&$renewed[1]['serverCertificateSha256']!==$station[1]['serverCertificateSha256'],'renewal rotates certificate and preserves ID');
+	api_check($renewed[0]===200&&$renewed[1]['serverCertificateSha256']!==$station[1]['serverCertificateSha256']&&!empty($renewed[1]['renewalToken']),'renewal staged for WinRM validation');
 	$db=new SQLite3(KONTROL_ID_DB,SQLITE3_OPEN_READONLY);
+	api_check($db->querySingle("SELECT cert_sha256 FROM endpoints WHERE cert_sha256='".$station[1]['serverCertificateSha256']."'")===$station[1]['serverCertificateSha256'],'old credential remains active before confirmation');
 	$stmt=$db->prepare('SELECT COUNT(*) FROM endpoints WHERE registered_id=:id');$stmt->bindValue(':id',$id,SQLITE3_TEXT);
 	api_check((int)$stmt->execute()->fetchArray(SQLITE3_NUM)[0]===1,'renewal leaves one active owner');$db->close();
 	$tamper_auth=api_authorize('kid-idtest-'.$test_suffix.'e','qa.'.$test_suffix.'.bound','bound metadata');
@@ -75,9 +76,9 @@ try{
 	$legacy_auth=api_authorize('kid-idtest-'.$test_suffix.'f','','');
 	$legacy=api_enroll('kid-idtest-'.$test_suffix.'f','','',$legacy_auth);
 	api_check($legacy[0]===200&&$legacy[1]['registeredId']==='','stations without administrative ID retain legacy behavior');
-	file_put_contents($test_root.'/mock-certificate.pem',$renewed[1]['serverCertificatePem']);
-	openssl_pkey_export($renewed[2],$test_private_key);file_put_contents($test_root.'/mock-key.pem',$test_private_key);unset($test_private_key);
-	file_put_contents($test_root.'/mock-fixture.json',json_encode(array('hostname'=>$host,'id'=>$id,'fingerprint'=>$renewed[1]['serverCertificateSha256'])));
+	file_put_contents($test_root.'/mock-certificate.pem',$station[1]['serverCertificatePem']);
+	openssl_pkey_export($station[2],$test_private_key);file_put_contents($test_root.'/mock-key.pem',$test_private_key);unset($test_private_key);
+	file_put_contents($test_root.'/mock-fixture.json',json_encode(array('hostname'=>$host,'id'=>$id,'fingerprint'=>$station[1]['serverCertificateSha256'])));
 	echo "API station identity tests passed.\n";
 }catch(Throwable $error){echo 'FAIL '.$error->getMessage()."\n";exit(1);}
 finally{$test_existing=is_file($test_root.'/created-fingerprints.json')?json_decode(file_get_contents($test_root.'/created-fingerprints.json'),true):array();file_put_contents($test_root.'/created-fingerprints.json',json_encode(array_values(array_unique(array_merge((array)$test_existing,$test_created)))));unset($test_credentials);}

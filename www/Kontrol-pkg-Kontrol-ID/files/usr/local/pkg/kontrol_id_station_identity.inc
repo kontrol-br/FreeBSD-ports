@@ -21,7 +21,12 @@ function kontrol_id_station_identity_fields($id, $comment) {
 }
 
 function kontrol_id_station_identity_schema(SQLite3 $db) {
-	foreach (array('endpoints' => array('registered_id', 'station_comment'),
+	if (!$db->exec("CREATE TABLE IF NOT EXISTS station_renewals (
+		token_hash TEXT PRIMARY KEY, previous_fp TEXT NOT NULL, station TEXT NOT NULL,
+		deadline INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0)")) {
+		throw new RuntimeException('Unable to initialize certificate renewals.');
+	}
+	foreach (array('endpoints' => array('registered_id', 'station_comment', 'cert_until', 'renew_requested'),
 		'enrollment_authorizations' => array('registered_id', 'station_comment', 'previous_fingerprint')) as $table => $fields) {
 		$columns = array();
 		$result = $db->query('PRAGMA table_info(' . $table . ')');
@@ -37,7 +42,8 @@ function kontrol_id_station_identity_schema(SQLite3 $db) {
 			while ($result && ($column = $result->fetchArray(SQLITE3_ASSOC))) { $columns[$column['name']] = true; }
 			if ($result) { $result->finalize(); }
 			foreach ($fields as $field) {
-				if (!isset($columns[$field]) && !$db->exec("ALTER TABLE {$table} ADD COLUMN {$field} TEXT NOT NULL DEFAULT ''")) {
+				$type = in_array($field, ['cert_until','renew_requested'], true) ? 'INTEGER NOT NULL DEFAULT 0' : "TEXT NOT NULL DEFAULT ''";
+				if (!isset($columns[$field]) && !$db->exec("ALTER TABLE {$table} ADD COLUMN {$field} {$type}")) {
 					throw new RuntimeException('Unable to migrate station identity metadata.');
 				}
 			}
@@ -117,12 +123,13 @@ function kontrol_id_station_store(SQLite3 $db, array $station, $previous_fingerp
 	$stmt->bindValue(':ip', $station['ip'], SQLITE3_TEXT);
 	$stmt->bindValue(':fingerprint', $station['cert_sha256'], SQLITE3_TEXT);
 	if (!$stmt->execute()) { throw new RuntimeException('Unable to update station IP binding.'); }
-	$stmt = $db->prepare('INSERT INTO endpoints(cert_sha256,ip,hostname,fqdn,enrolled_at,last_seen,revoked,registered_id,station_comment) ' .
-		'VALUES(:cert_sha256,:ip,:hostname,:fqdn,:enrolled_at,0,0,:registered_id,:station_comment)');
+	$stmt = $db->prepare('INSERT INTO endpoints(cert_sha256,ip,hostname,fqdn,enrolled_at,last_seen,revoked,registered_id,station_comment,cert_until) ' .
+		'VALUES(:cert_sha256,:ip,:hostname,:fqdn,:enrolled_at,0,0,:registered_id,:station_comment,:until)');
 	foreach (array('cert_sha256','ip','hostname','fqdn','registered_id','station_comment') as $field) {
 		$stmt->bindValue(':' . $field, $station[$field], SQLITE3_TEXT);
 	}
 	$stmt->bindValue(':enrolled_at', time(), SQLITE3_INTEGER);
+	$stmt->bindValue(':until', (int)($station['cert_until'] ?? 0), SQLITE3_INTEGER);
 	if (!$stmt->execute()) { throw new RuntimeException('Unable to store station enrollment.'); }
 	foreach (array_unique($old_ips) as $ip) {
 		if ($ip === '') { continue; }
@@ -136,7 +143,7 @@ function kontrol_id_station_store(SQLite3 $db, array $station, $previous_fingerp
 
 function kontrol_id_station_current_metadata(SQLite3 $db) {
 	$records = array();
-	$result = $db->query("SELECT cert_sha256,hostname,fqdn,registered_id,station_comment FROM endpoints WHERE revoked=0 AND (registered_id<>'' OR station_comment<>'') ORDER BY cert_sha256");
+	$result = $db->query("SELECT cert_sha256,hostname,fqdn,registered_id,station_comment,cert_until FROM endpoints WHERE revoked=0 AND (registered_id<>'' OR station_comment<>'' OR cert_until>0) ORDER BY cert_sha256");
 	while ($result && ($row = $result->fetchArray(SQLITE3_ASSOC))) { $records[] = $row; }
 	if ($result) { $result->finalize(); }
 	return $records;
@@ -192,7 +199,8 @@ function kontrol_id_station_validate_records($records) {
 		}
 		$fingerprints[$fingerprint] = true;
 		$ids[$metadata['registered_id']] = true;
-		$validated[] = array_merge($metadata, array('cert_sha256'=>$fingerprint,'hostname'=>$hostname,'fqdn'=>$fqdn));
+		$validated[] = array_merge($metadata, array('cert_sha256'=>$fingerprint,'hostname'=>$hostname,'fqdn'=>$fqdn,
+			'cert_until'=>max(0,(int)($row['cert_until'] ?? 0))));
 	}
 	return $validated;
 }
@@ -205,7 +213,7 @@ function kontrol_id_station_restore_metadata(SQLite3 $db, $records) {
 	if ($records === $current) { return; }
 	if (!$db->exec('BEGIN IMMEDIATE')) { throw new RuntimeException('Station database is busy.'); }
 	try {
-		if (!$db->exec("UPDATE endpoints SET registered_id='',station_comment=''")) {
+		if (!$db->exec("UPDATE endpoints SET registered_id='',station_comment='',cert_until=0")) {
 			throw new RuntimeException('Unable to prepare station identity restore.');
 		}
 		foreach ($records as $row) {
@@ -217,10 +225,11 @@ function kontrol_id_station_restore_metadata(SQLite3 $db, $records) {
 				($fqdn !== '' && !preg_match('/^[a-z0-9][a-z0-9.-]{0,252}$/D', $fqdn))) {
 				throw new InvalidArgumentException('Invalid station identity backup.');
 			}
-			$stmt = $db->prepare("INSERT INTO endpoints(cert_sha256,ip,hostname,fqdn,enrolled_at,registered_id,station_comment) VALUES(:fp,'',:hostname,:fqdn,:now,:id,:comment) " .
-				'ON CONFLICT(cert_sha256) DO UPDATE SET registered_id=excluded.registered_id,station_comment=excluded.station_comment');
+			$stmt = $db->prepare("INSERT INTO endpoints(cert_sha256,ip,hostname,fqdn,enrolled_at,registered_id,station_comment,cert_until) VALUES(:fp,'',:hostname,:fqdn,:now,:id,:comment,:until) " .
+				'ON CONFLICT(cert_sha256) DO UPDATE SET registered_id=excluded.registered_id,station_comment=excluded.station_comment,cert_until=excluded.cert_until');
 			foreach (array(':fp'=>$fingerprint,':hostname'=>$hostname,':fqdn'=>$fqdn,':id'=>$metadata['registered_id'],':comment'=>$metadata['station_comment']) as $key=>$value) { $stmt->bindValue($key,$value,SQLITE3_TEXT); }
 			$stmt->bindValue(':now',time(),SQLITE3_INTEGER);
+			$stmt->bindValue(':until',$row['cert_until'],SQLITE3_INTEGER);
 			if (!$stmt->execute()) { throw new RuntimeException('Unable to restore station identity metadata.'); }
 		}
 		if (!$db->exec('DELETE FROM identities') || !$db->exec('COMMIT')) {

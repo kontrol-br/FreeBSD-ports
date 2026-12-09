@@ -60,7 +60,14 @@ try {
     $state.SetValue('LocalAccountSid', $sid)
     $owner.Invoke($null, @($state, $sid, $description))
     Refused { $owner.Invoke($null, @($state, ($sid + '1'), $description)) } 'refuse replaced SID'
+    $native = $assembly.GetType('Kontrol.Identity.Provisioner.NativeMethods', $true)
+    $groups = $native.GetMethod('WinRmGroupSids', $flags).Invoke($null, @())
+    Check (($groups -join ',') -eq 'S-1-5-32-545,S-1-5-32-580') 'only Users and Remote Management Users for WinRM'
     $form = $assembly.GetType('Kontrol.Identity.Provisioner.ProvisionerForm')
+    $setup = $form.GetMethod('BuildWinRmScript',$flags).Invoke($null, @(
+        'test-host','thumb','*','issuer','','*',$name,'dummy',5986,[string[]]@('192.0.2.1')))
+    [void][scriptblock]::Create($setup)
+    Check ($setup -notmatch '(Restart|Stop)-Service') 'configure the listener without stopping WinRM or WMI'
     foreach ($cleanupSid in @($null, $sid)) {
         $scriptText = $form.GetMethod('BuildRemovalScript',$flags).Invoke($null, @('cert','subject','resource','issuer',$cleanupSid))
         [void][scriptblock]::Create($scriptText)

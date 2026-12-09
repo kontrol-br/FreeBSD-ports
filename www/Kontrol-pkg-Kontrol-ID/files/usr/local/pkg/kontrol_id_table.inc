@@ -72,7 +72,7 @@ final class KontrolIdTable {
 	public function stationOrder(SQLite3 $db) {
 		$key = $this->key;
 		$expr = $key;
-		if (!in_array($key, ['enrolled_at','last_seen'], true)) {
+		if (!in_array($key, ['enrolled_at','last_seen','cert_until','renew_requested'], true)) {
 			$db->createCollation('kid_sort', static fn($a, $b) =>
 				strcmp(self::orderKey($key, $a), self::orderKey($key, $b)));
 			$expr .= ' COLLATE kid_sort';

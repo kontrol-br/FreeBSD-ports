@@ -2,7 +2,7 @@
 
 PORTNAME=	Kontrol-pkg-Kontrol-ID
 PORTVERSION=	0.6.0
-PORTREVISION=	1
+PORTREVISION=	2
 CATEGORIES=	www
 MASTER_SITES=	# empty
 DISTFILES=	# empty
@@ -63,6 +63,8 @@ do-install:
 		${STAGEDIR}${PREFIX}/libexec/kontrol-basic-auth
 	${INSTALL_SCRIPT} ${FILESDIR}${PREFIX}/libexec/kontrol-id-policy-sync.php \
 		${STAGEDIR}${PREFIX}/libexec/kontrol-id-policy-sync.php
+	${INSTALL_SCRIPT} ${FILESDIR}${PREFIX}/libexec/kontrol-id-certificates.php \
+		${STAGEDIR}${PREFIX}/libexec/kontrol-id-certificates.php
 	${INSTALL_SCRIPT} ${FILESDIR}${PREFIX}/libexec/kontrol-id-access.php \
 		${STAGEDIR}${PREFIX}/libexec
 	${INSTALL_SCRIPT} ${FILESDIR}${PREFIX}/etc/rc.d/kontrol_id_access \
@@ -84,6 +86,8 @@ do-install:
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id.inc \
 		${STAGEDIR}${PREFIX}/pkg
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id_station_identity.inc \
+		${STAGEDIR}${PREFIX}/pkg
+	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id_certificates.inc \
 		${STAGEDIR}${PREFIX}/pkg
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/kontrol_id.xml \
 		${STAGEDIR}${PREFIX}/pkg

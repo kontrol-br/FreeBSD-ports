@@ -70,13 +70,16 @@ namespace Kontrol.Identity.Provisioner
             Place(Caption("Atividade"), 0, 11, 2, new Padding(0, 2, 0, 3));
             Place(new FieldFrame(log) { Height = 62 }, 0, 12, 2, Padding.Empty);
             AddNote(stationStatus, 13, Muted);
+            AddNote(validity, 14, Muted);
+            renew.Text = "Renovar certificado";
+            Place(renew, 0, 15, 2, new Padding(0, 5, 0, 0));
 
             var footer = new Label {
                 Text = "2016–" + DateTime.Now.Year + " - Copyright - Kontrol Tecnologia EPP - Powered by KONTROL.",
                 AutoSize = true, Font = new Font("Segoe UI", 8F),
                 ForeColor = Muted, TextAlign = ContentAlignment.MiddleCenter
             };
-            Place(footer, 0, 14, 2, new Padding(0, 9, 0, 4));
+            Place(footer, 0, 16, 2, new Padding(0, 9, 0, 4));
             ResumeLayout(true);
         }
 

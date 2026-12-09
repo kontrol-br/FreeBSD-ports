@@ -29,6 +29,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 			$saveerror = true;
 			$savemsg = 'Secure provisioning could not be prepared: ' . $exception->getMessage();
 		}
+	} elseif (isset($_POST['mark_renewal']) && is_string($_POST['mark_renewal']) &&
+		preg_match('/^[A-F0-9]{64}$/D', $_POST['mark_renewal'])) {
+		$db = new SQLite3(KONTROL_ID_DB);
+		$db->busyTimeout(2000);
+		$mark = empty($_POST['cancel_renewal']);
+		$stmt = $db->prepare('UPDATE endpoints SET renew_requested=:when WHERE cert_sha256=:fp AND revoked=0');
+		$stmt->bindValue(':when', $mark ? time() : 0, SQLITE3_INTEGER);
+		$stmt->bindValue(':fp', $_POST['mark_renewal'], SQLITE3_TEXT);
+		$saveerror = !$stmt->execute() || $db->changes() !== 1;
+		$db->close();
+		$savemsg = $saveerror ? 'Station record changed. Refresh the list.' : ($mark ?
+			'Marked for renewal. Run the Provisioner on this station and select Renovar certificado.' :
+			'Renewal reminder cleared.');
 	} elseif (isset($_POST['revoke_endpoint']) && preg_match('/^[A-Fa-f0-9]{64}$/D', $_POST['revoke_endpoint'])) {
 		kontrol_id_station_change_lock();
 		config_read_file(true, false);
@@ -96,7 +109,7 @@ $rows = array();
 $row_count = 0;
 if ($view === 'stations') {
 	$listing = new KontrolIdTable(['registered_id'=>'Registered ID','station_comment'=>'Comment','ip'=>'IP',
-		'hostname'=>'Hostname','fqdn'=>'FQDN','enrolled_at'=>'Enrolled','last_seen'=>'Last Seen'],
+		'hostname'=>'Hostname','fqdn'=>'FQDN','enrolled_at'=>'Enrolled','last_seen'=>'Last Seen','cert_until'=>'Certificate expires','renew_requested'=>'Renewal'],
 		$_GET, ['view'=>$view,'q'=>$search], 'hostname');
 	$where = ' WHERE revoked=0';
 	if ($search !== '') {
@@ -112,7 +125,7 @@ if ($view === 'stations') {
 	$max_page = max(1, (int)ceil($row_count / $page_size));
 	$page = min($page, $max_page);
 	$stmt = $db->prepare(
-		'SELECT cert_sha256,ip,hostname,fqdn,enrolled_at,last_seen,registered_id,station_comment FROM endpoints' . $where .
+		'SELECT cert_sha256,ip,hostname,fqdn,enrolled_at,last_seen,registered_id,station_comment,cert_until,renew_requested FROM endpoints' . $where .
 		' ORDER BY ' . $listing->stationOrder($db) . ' LIMIT :limit OFFSET :offset'
 	);
 	if ($search !== '') {
@@ -260,6 +273,25 @@ if (!empty($savemsg)) {
 </div>
 
 <div class="panel panel-default">
+	<div class="panel-heading"><h2 class="panel-title">WinRM certificates</h2></div>
+	<div class="table-responsive"><table class="table table-striped table-hover">
+		<thead><tr><th>Certificate</th><th>Expires</th><th>Days left</th><th>Status</th><th>Renewal</th></tr></thead>
+		<tbody>
+		<?php foreach (kontrol_id_certificate_inventory($settings) as $name=>$end):
+			[$style,$label,$days] = kontrol_id_cert_status($end,$now); ?>
+			<tr><td><?=htmlspecialchars($name)?></td><td><?=$end ? date('Y-m-d', $end) : '—'?></td>
+			<td><?=$days ?? '—'?></td><td><span class="label label-<?=$style?>"><?=$label?></span></td>
+			<td><?=$name === 'CA' ? 'Manual. Distribute the new CA before retiring this one.' :
+				'Automatic for the managed client within 180 days of expiry, if the CA is valid long enough.'?></td></tr>
+		<?php endforeach; ?>
+		</tbody>
+	</table></div>
+	<div class="panel-body">
+		<a class="btn btn-default btn-sm" href="?view=stations&amp;sort=cert_until&amp;dir=asc"><i class="fa fa-calendar"></i> Review station certificates</a>
+		<p class="help-block">Warnings appear at 180, 90 and 30 days. To renew early, run the configured Provisioner on the station and select <strong>Renovar certificado</strong>. Marking a station creates a local reminder only. No scheduled task runs on Windows. Older enrollments may show an unknown expiry until renewed.</p>
+	</div>
+</div>
+<div class="panel panel-default">
 	<div class="panel-heading"><h2 class="panel-title">Windows Provisioning</h2></div>
 	<div class="panel-body">
 		<?php if (!$endpoint_identity_active): ?>
@@ -326,7 +358,7 @@ if (!empty($savemsg)) {
 	</div>
 	<div class="panel-body table-responsive">
 	<table class="table table-striped table-hover">
-		<thead><tr><?=$listing->headers()?><th></th></tr></thead>
+		<thead><tr><?=$listing->headers()?><th>Status</th><th></th></tr></thead>
 		<tbody>
 		<?php foreach ($rows as $row): ?>
 		<tr>
@@ -334,10 +366,23 @@ if (!empty($savemsg)) {
 			<td><?=$row['ip'] !== '' ? htmlspecialchars($row['ip']) : '<span class="text-muted">Awaiting current IP</span>'?></td><td><?=htmlspecialchars($row['hostname'])?></td><td><?=htmlspecialchars($row['fqdn'])?></td>
 			<td><?=htmlspecialchars(date('Y-m-d H:i:s', (int)$row['enrolled_at']))?></td>
 			<td><?=$row['last_seen'] ? htmlspecialchars(date('Y-m-d H:i:s', (int)$row['last_seen'])) : 'Never'?></td>
+			<?php [$style,$label,$days] = kontrol_id_cert_status((int)$row['cert_until'],$now); ?>
+			<td class="text-nowrap"><?=$days === null ? '—' : date('Y-m-d', (int)$row['cert_until'])?>
+				<?php if ($days !== null): ?><br><small><?=intval($days)?> days left</small><?php endif; ?></td>
+			<td><form method="post">
+				<input type="hidden" name="mark_renewal" value="<?=htmlspecialchars($row['cert_sha256'])?>">
+				<?php if ($row['renew_requested']): ?>
+				<span class="label label-info">Requested <?=date('Y-m-d',(int)$row['renew_requested'])?></span>
+				<button type="submit" class="btn btn-xs btn-default" name="cancel_renewal" value="1">Clear</button>
+				<?php else: ?>
+				<button type="submit" class="btn btn-xs btn-default">Mark for renewal</button>
+				<?php endif; ?>
+			</form></td>
+			<td><span class="label label-<?=$style?>"><?=$label?></span></td>
 			<td><form method="post"><button class="btn btn-xs btn-danger" name="revoke_endpoint" value="<?=htmlspecialchars($row['cert_sha256'])?>">Remove</button></form></td>
 		</tr>
 		<?php endforeach; ?>
-		<?php if (empty($rows)): ?><tr><td colspan="8">No station matches this search.</td></tr><?php endif; ?>
+		<?php if (empty($rows)): ?><tr><td colspan="11">No station matches this search.</td></tr><?php endif; ?>
 		</tbody>
 	</table>
 	<?php if ($row_count > $page_size): ?>

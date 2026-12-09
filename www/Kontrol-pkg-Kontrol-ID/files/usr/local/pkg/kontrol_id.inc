@@ -7,6 +7,7 @@ require_once('auth.inc');
 require_once('certs.inc');
 require_once('xmlrpc_client.inc');
 require_once(__DIR__ . '/kontrol_id_station_identity.inc');
+require_once(__DIR__ . '/kontrol_id_certificates.inc');
 require_once(__DIR__ . '/kontrol_id_access.inc');
 require_once(__DIR__ . '/kontrol_id_mobile.inc');
 require_once(__DIR__ . '/kontrol_id_directory.inc');
@@ -2161,7 +2162,7 @@ function kontrol_id_ensure_pki() {
 			'organizationalUnitName' => 'Kontrol-ID',
 			'commonName' => 'Kontrol-ID Internal CA'
 		);
-		if (!ca_create($ca, '3072', '3650', $dn, 'sha256')) {
+		if (!ca_create($ca, '3072', '7300', $dn, 'sha256')) {
 			throw new Exception('Unable to create the Kontrol-ID certificate authority.');
 		}
 		config_set_path('ca/', $ca);
@@ -2185,18 +2186,7 @@ function kontrol_id_ensure_pki() {
 		}
 	}
 	if (empty($client['crt']) || empty($client['prv'])) {
-		$client = array(
-			'refid' => uniqid(),
-			'descr' => 'Kontrol-ID WinRM Client'
-		);
-		$dn = array(
-			'organizationName' => 'Kontrol',
-			'organizationalUnitName' => 'Kontrol-ID',
-			'commonName' => 'Kontrol-ID-WinRM-Client'
-		);
-		if (!cert_create($client, $settings['ca_ref'], '3072', '1825', $dn, 'user', 'sha256')) {
-			throw new Exception('Unable to create the Kontrol-ID WinRM client certificate.');
-		}
+		$client = kontrol_id_issue_winrm_client($ca, uniqid());
 		config_set_path('cert/', $client);
 		$settings['client_cert_ref'] = $client['refid'];
 		$changed = true;
@@ -2314,6 +2304,7 @@ function kontrol_id_ensure_storage() {
 		"fqdn TEXT NOT NULL DEFAULT '', approved_by TEXT NOT NULL, created_at INTEGER NOT NULL, " .
 		'expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0)');
 	kontrol_id_station_identity_schema($db);
+	$db->exec('DELETE FROM station_renewals WHERE deadline<' . time());
 	if ($new_station_db) {
 		kontrol_id_station_restore_metadata($db,
 			config_get_path('installedpackages/kontrolidstations/config', array()));
@@ -4572,6 +4563,7 @@ function kontrol_id_resync($sync = true, $force_engine_restart = false) {
 	kontrol_id_write_helper_config();
 	kontrol_id_write_domain_config();
 	kontrol_id_policy_schedule();
+	kontrol_id_certificate_schedule(true);
 	$settings = kontrol_id_get_settings();
 	$previous_engine = config_get_path('installedpackages/e2guardian/config/0', array());
 	kontrol_id_iot_write(kontrol_id_iot_active($settings));
@@ -4850,6 +4842,7 @@ function kontrol_id_deinstall() {
 		kontrol_id_set_settings($settings);
 		$restart_webgui = kontrol_id_restore_webgui_certificate($settings);
 		kontrol_id_policy_schedule();
+		kontrol_id_certificate_schedule(false);
 		@unlink(KONTROL_ID_WINBIND_MARKER);
 		kontrol_id_manage_winbind(false);
 		write_config('Kontrol-ID integrations removed.');
