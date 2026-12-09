@@ -448,6 +448,57 @@ function e2g_delTree($dir) {
     }
 }
 
+// Fold only the account token. Never lowercase an administrator's comments.
+// Lists are independent: a ban and an exception must both reach the engine.
+function kid_normalize_user_lines($text, &$names = null) {
+    $names = array();
+    $output = array();
+    foreach (preg_split('/\r\n?|\n/', (string)$text) as $line) {
+        if (!preg_match('/^\s*([^\s#]+)(.*)$/D', $line, $parts)) {
+            $output[] = $line;
+            continue;
+        }
+        $name = mb_strtolower($parts[1], 'UTF-8');
+        if (isset($names[$name])) {
+            // Retain notes on a duplicate as a separate comment.
+            $note = ltrim($parts[2], " \t#");
+            if ($note !== '') {
+                $output[] = '# ' . $note;
+            }
+            continue;
+        }
+        $names[$name] = true;
+        $output[] = $name . $parts[2];
+    }
+    return implode("\n", $output);
+}
+
+function kid_validate_user_lists(&$post, $groups, &$input_errors) {
+    $owners = array();
+    foreach (array('exceptionuserlist', 'banneduserlist') as $key) {
+        if (isset($post[$key])) {
+            $post[$key] = kid_normalize_user_lines($post[$key]);
+        }
+    }
+    foreach ($groups as $group) {
+        $key = strtolower((string)($group['name'] ?? ''));
+        if ($key === '' || !isset($post[$key])) {
+            continue;
+        }
+        $post[$key] = kid_normalize_user_lines($post[$key], $names);
+        foreach ($names as $name => $_) {
+            if (isset($owners[$name]) && $owners[$name] !== $key) {
+                $input_errors[] = sprintf(
+                    'User "%s" is already assigned to another policy group. Use only one group per username.',
+                    htmlspecialchars((string)$name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+                );
+                return;
+            }
+            $owners[$name] = $key;
+        }
+    }
+}
+
 function e2_text_area_decode($text) {
         return preg_replace('/\r\n/', "\n", base64_decode($text));
 }
@@ -2527,12 +2578,12 @@ function sync_package_e2guardian($via_rpc = "no", $install_process = false) {
     $e2guardian_users = $config['installedpackages']['e2guardianusers']['config'][0];
     file_put_contents(
         $e2guardian_dir . "/lists/authplugins/exceptionuserlist",
-        e2_text_area_decode($e2guardian_users['exceptionuserlist'] ?? ''),
+        kid_normalize_user_lines(e2_text_area_decode($e2guardian_users['exceptionuserlist'] ?? '')),
         LOCK_EX
     );
     file_put_contents(
         $e2guardian_dir . "/lists/authplugins/banneduserlist",
-        e2_text_area_decode($e2guardian_users['banneduserlist'] ?? ''),
+        kid_normalize_user_lines(e2_text_area_decode($e2guardian_users['banneduserlist'] ?? '')),
         LOCK_EX
     );
 
@@ -2850,15 +2901,13 @@ break;
                 );
             }
         }
-        $import_users = array_values(array_unique(array_filter(array_map('trim', $import_users), 'strlen')));
+        // Normalize old backups and directory members without changing config.xml.
+        kid_normalize_user_lines(implode("\n", $import_users), $user_names);
+        $import_users = array_keys($user_names);
         asort($import_users);
         if (!empty($import_users)) {
             foreach ($import_users as $new_user) {
-                if (preg_match("/(\S+)\s+(\S+)/", $new_user, $matches)) {
-                    $filtergroupslist .= $matches[1] . "=filter" . $count . " #" . $matches[2] . "\n";
-                } elseif (preg_match("/(\S+)/", $new_user, $matches)) {
-                    $filtergroupslist .= $matches[1] . "=filter" . $count . "\n";
-                }
+                $filtergroupslist .= $new_user . "=filter" . $count . "\n";
             }
         }
         if (is_array($config['installedpackages']['e2guardianips']) &&
@@ -2889,7 +2938,7 @@ break;
         <field>
             <fieldname>{$e2guardian_group_name}</fieldname>
             <fielddescr>{$e2guardian_groups['name']}</fielddescr>
-            <description><![CDATA[Include users for this group one per line<br>Hint:KONTROL\smith #John Smith]]></description>
+            <description><![CDATA[One username per line. Names are saved in lowercase and can belong to only one manual group. Comments keep their original case.<br>Example: kontrol\smith #John Smith]]></description>
             <type>textarea</type>
 
             <cols>80</cols><rows>12</rows>
@@ -4056,6 +4105,10 @@ function e2guardian_start($via_rpc = "no", $install_process = false, $force_star
 
 function e2guardian_validate_input($post, &$input_errors) {
     global $config, $pkg, $id;
+    if (($pkg['name'] ?? '') === 'e2guardianusers') {
+        kid_validate_user_lists($_POST, $config['installedpackages']['e2guardiangroups']['config'] ?? array(), $input_errors);
+        $post = $_POST;
+    }
         if (is_array($config['installedpackages']['e2guardian'])) {
                 $settings = $config['installedpackages']['e2guardian']['config'][0];
         } else {

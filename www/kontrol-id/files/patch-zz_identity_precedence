@@ -1,0 +1,50 @@
+--- src/NaughtyFilter.hpp.orig
++++ src/NaughtyFilter.hpp
+@@ -113,4 +113,6 @@
+     bool is_text = false;
+     bool issiteonly = false;
++    bool identity_ip_exception = false;
++    bool identity_content_exception = false;
+     bool special_exception_ip = false;
+     bool special_banned_ip = false;
+--- src/NaughtyFilter.cpp.orig
++++ src/NaughtyFilter.cpp
+@@ -153,4 +153,6 @@
+     waschecked = false; // flags
+     wasrequested = false;
++    identity_ip_exception = false;
++    identity_content_exception = false;
+     isexception = false;
+     isourwebserver = false;
+--- src/StoryBoard.cpp.orig
++++ src/StoryBoard.cpp
+@@ -18,4 +18,5 @@
+ #include "StoryBoard.hpp"
+ #include "OptionContainer.hpp"
++#include "Auth.hpp"
+ #include "RegExp.hpp"
+ #include <cstdlib>
+@@ -777,4 +778,13 @@
+             switch (i->action_id) {
+                 case SB_FUNC_SETEXCEPTION:
++                    // With endpoint identification, an IP exception only
++                    // exempts content filtering. Resolve the actual user or
++                    // IoT ID and check its bans before granting it.
++                    if ((res.mess_no == 600 || res.mess_no == 631) &&
++                        o.authplugins.size() == 1 &&
++                        static_cast<AuthPlugin *>(o.authplugins.front())->getPluginName() == "kontrol-identity") {
++                        cm.identity_ip_exception = true;
++                        break;
++                    }
+                     cm.isexception = true;
+                     cm.isGrey = false;
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -1251,5 +1251,6 @@
+             //
+ //            if (!(checkme.isBlocked || checkme.isbypass))
+-            if (fg_req && !(checkme.isBlocked || checkme.isdone || checkme.special_exception_ip) && authed) {
++            if (fg_req && !(checkme.isBlocked || checkme.isdone || checkme.special_exception_ip ||
++                            checkme.identity_content_exception) && authed) {
+ // Main checking is now done in Storyboard function(s)
+                 //   String funct = "checkrequest";

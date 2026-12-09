@@ -1,6 +1,17 @@
 --- src/ConnectionHandler.cpp.orig
 +++ src/ConnectionHandler.cpp
-@@ -3150,6 +3150,15 @@
+@@ -1691,3 +1691,10 @@
+     int filtergroup = cm.filtergroup;
+     int logged_filtergroup = (cm.special_exception_ip || cm.special_banned_ip || cm.filtergroup < 0 || filtergroup < 0) ? -1 : filtergroup;
++    // A pending login is not a grant. Only change the group serialized in
++    // the access log, and validate it against this connection's list set.
++    if (logged_filtergroup >= 0 &&
++        (cm.auth_result == E2AUTH_REDIRECT || cm.auth_result == E2AUTH_CAPTIVE_PORTAL) &&
++        SBauth.group_source == "portal-policy" && getFG(SBauth.filter_group)) {
++        logged_filtergroup = SBauth.filter_group;
++    }
+     HTTPHeader *reqheader = cm.request_header;
+@@ -3150,6 +3157,15 @@
  #ifdef E2DEBUG
                  std::cerr << "Auth plugin told us to redirect client to \"" << clientuser << "\"; not querying remaining plugins" << std::endl;
  #endif
@@ -16,7 +27,7 @@
                  if (isconnect_like)      // it is connect or trans https so cannot send redirect
                  {
                      dobreak = true;
-@@ -3160,7 +3169,7 @@
+@@ -3160,7 +3176,7 @@
                  } else {
                      // ident plugin told us to redirect to a login page
                      String writestring("HTTP/1.1 302 Redirect\r\nLocation: ");

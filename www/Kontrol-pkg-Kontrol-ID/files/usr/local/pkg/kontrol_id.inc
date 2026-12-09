@@ -1003,6 +1003,7 @@ function kontrol_id_get_settings() {
 		$settings = array();
 	}
 	$settings = kontrol_id_migrate_basic_settings(array_merge(kontrol_id_defaults(), $settings));
+	$settings['unknown_user'] = strtolower(trim((string)$settings['unknown_user']));
 	$settings['portal_auth_mode'] = kontrol_id_portal_mode($settings);
 	$settings['portal_ttl'] = (string)(3600 * kontrol_id_portal_duration_hours($settings['portal_ttl']));
 	return $settings;
@@ -2647,6 +2648,10 @@ function kontrol_id_e2guardian_policy_users($e2guardian_group) {
 	if (!kontrol_id_policy_enabled($settings)) {
 		return array();
 	}
+	// An AD account must not assign a policy to every unidentified endpoint.
+	// Only manual Users entries can select the configured placeholder.
+	$reserved = kontrol_id_endpoint_identity_mode($settings)
+		? trim((string)($settings['unknown_user'] ?? 'unknown')) : '';
 	$wanted = strtolower(trim((string)$e2guardian_group));
 	foreach ((array)(kontrol_id_policy_cache()['mappings'] ?? array()) as $mapping) {
 		if (strtolower((string)($mapping['e2guardian_group'] ?? '')) !== $wanted) {
@@ -2655,8 +2660,8 @@ function kontrol_id_e2guardian_policy_users($e2guardian_group) {
 		$users = array();
 		foreach ((array)($mapping['members'] ?? array()) as $member) {
 			foreach ((array)($member['identities'] ?? array()) as $identity) {
-				$identity = trim((string)$identity);
-				if ($identity !== '') {
+				$identity = mb_strtolower(trim((string)$identity), 'UTF-8');
+				if ($identity !== '' && strcasecmp($identity, $reserved) !== 0) {
 					$users[] = $identity;
 				}
 			}
@@ -4264,6 +4269,9 @@ function kontrol_id_validate(&$post, &$input_errors) {
 	$inactive = kontrol_id_inactive_general_values($post, $saved,
 		($post['kid_domain_setup'] ?? '') === '1');
 	$post = array_replace($post, $inactive);
+	if (isset($post['unknown_user']) && is_string($post['unknown_user'])) {
+		$post['unknown_user'] = strtolower(trim($post['unknown_user']));
+	}
 	if (kontrol_id_access_enabled()) {
 		try { kontrol_id_access_runtime(array_merge(kontrol_id_get_settings(), $post)); }
 		catch (Throwable $e) { $input_errors[] = $e->getMessage(); }

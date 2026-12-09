@@ -98,7 +98,7 @@
         <field>
             <fieldname>exceptionuserlist</fieldname>
             <fielddescr>Exception User List</fielddescr>
-            <description><![CDATA[Users in this list bypass content filtering while access remains logged. Enter one identity per line. DOMAIN\user, user@REALM and bare user names are normalized case-insensitively.]]></description>
+            <description><![CDATA[In identification modes, enter a username, IoT device ID or the configured Unknown Username, one per line. This bypasses content filtering only. IP and identity bans, mandatory portal login and Deny access still apply. DOMAIN\user, user@REALM and bare user names are normalized case-insensitively.]]></description>
             <type>textarea</type>
             <cols>80</cols>
             <rows>12</rows>
@@ -111,7 +111,7 @@
         <field>
             <fieldname>banneduserlist</fieldname>
             <fielddescr>Banned User List</fielddescr>
-            <description><![CDATA[Users in this list are denied before group policy is evaluated. A banned entry takes precedence when the same identity is also present in the exception list.]]></description>
+            <description><![CDATA[A ban overrides IP and user exceptions, including for an IoT device ID. The configured Unknown Username applies only to unidentified clients. A recognized device uses its own ID.]]></description>
             <type>textarea</type>
             <cols>80</cols>
             <rows>12</rows>

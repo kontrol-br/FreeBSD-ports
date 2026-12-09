@@ -94,7 +94,7 @@
 	<field>
 			<fieldname>exceptioniplist</fieldname>
 			<fielddescr>Exception Ip List</fielddescr>
-			<description><![CDATA[Include ip addresses and or ip addresses/netmask of computers from which web access should not be filtered.<br>This list does not work with DenyAll group mode.]]></description>
+			<description><![CDATA[Enter source IP addresses or networks to bypass content filtering. In identification modes, this does not override IP or identity bans, mandatory portal login or Deny access.]]></description>
 			<type>textarea</type>
 			<cols>80</cols>
 			<rows>11</rows>
@@ -103,7 +103,7 @@
 	<field>
 			<fieldname>bannediplist</fieldname>
 			<fielddescr>Banned Ip List</fielddescr>
-			<description><![CDATA[Include ip addresses and or ip addresses/netmask of computers from which web access should be Denied.]]></description>
+			<description><![CDATA[Deny these source IP addresses or networks, even if a device is registered as IoT or listed as an exception.]]></description>
 			<type>textarea</type>
 			<cols>80</cols>
 			<rows>11</rows>

@@ -468,7 +468,7 @@
 				Applies to Transparent identification and Explicit proxy with endpoint identification.
 				The unknown-user action applies to the selected sources. In Access Portal, choose
 				<b>Use identification scope from General</b> to require network login for the same IPv4 sources.
-				Custom portal networks can require login independently. Outside both scopes, unknown users still follow their IP and policy-group ACLs.
+				Custom portal networks can require login independently. Outside both scopes, unidentified clients follow the group assigned to Unknown Username in Users, then the source IP group or the default group.
 				Choose all networks to retain the existing behavior. In explicit mode, firewall rules must also prevent
 				direct Internet access from enforced networks; PAC/WPAD alone cannot force clients through the proxy.
 			]]></description>
@@ -508,7 +508,7 @@
 		<field>
 			<fielddescr>Unknown Username</fielddescr>
 			<fieldname>unknown_user</fieldname>
-			<description>Identity recorded by Kontrol-ID when automatic identification is unavailable.</description>
+			<description>When identification fails, enter this name on its own line in one policy group under Users to override the source IP group. Leave it out to use IP rules. This assignment does not bypass login or Deny access.</description>
 			<type>input</type>
 			<default_value>unknown</default_value>
 		</field>

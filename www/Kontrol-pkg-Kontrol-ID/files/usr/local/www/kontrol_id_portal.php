@@ -88,6 +88,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 			$attempt->execute();
 
 			if ($authenticated && $allowed) {
+				// Preserve the directory's spelling during authentication only.
+				$username = mb_strtolower($username, 'UTF-8');
 				$now = time();
 				$network = kontrol_id_access_status($client_ip);
 				if ($network['required']) {

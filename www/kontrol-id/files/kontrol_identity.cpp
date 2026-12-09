@@ -87,6 +87,8 @@ struct map_snapshot {
     std::vector<network_entry> networks;
     std::vector<range_entry> ranges;
     std::unordered_map<std::string, int> users;
+    int unknown_group = -1;
+    bool special_ip_entries = false;
     std::unordered_set<std::string> exception_users;
     std::unordered_set<std::string> banned_users;
 };
@@ -199,6 +201,8 @@ void read_ip_map(const std::string &path, map_snapshot &snapshot)
             continue;
         const std::string key = trim_copy(line.substr(0, separator));
         const int group = parse_group(line.substr(separator + 1));
+        if (group == kExceptionGroup || group == kBannedGroup)
+            snapshot.special_ip_entries = true;
         if (group == -1 || !parse_ip_entry(key, group, snapshot))
             syslog(LOG_WARNING, "Kontrol-ID identity: ignored invalid IP map entry: %s",
                 line.c_str());
@@ -209,7 +213,39 @@ void read_ip_map(const std::string &path, map_snapshot &snapshot)
         });
 }
 
-void read_user_map(const std::string &path, map_snapshot &snapshot)
+// Shared by policy selection and pre-login logging. Keep the existing
+// precedence: exact address, longest network prefix, then first range.
+int lookup_ip_group(const map_snapshot &snapshot, const std::string &ip)
+{
+    uint32_t address = 0;
+    if (!parse_ipv4(ip, address))
+        return -1;
+
+    const auto exact = snapshot.exact.find(address);
+    if (exact != snapshot.exact.end())
+        return exact->second;
+    for (const auto &net : snapshot.networks) {
+        if ((address & net.mask) == net.network)
+            return net.group;
+    }
+    for (const auto &range : snapshot.ranges) {
+        if (address >= range.first && address <= range.last)
+            return range.group;
+    }
+    return -1;
+}
+
+// Only group selection is overridden. Special IP policy still takes
+// precedence, and no group membership can satisfy a login requirement.
+int lookup_unknown_group(const map_snapshot &snapshot, int by_ip)
+{
+    if (by_ip == kBannedGroup)
+        return by_ip;
+    return snapshot.unknown_group >= 0 ? snapshot.unknown_group : by_ip;
+}
+
+void read_user_map(const std::string &path, map_snapshot &snapshot,
+    const std::string &unknown_label)
 {
     std::ifstream input(path.c_str());
     std::string line;
@@ -220,16 +256,24 @@ void read_user_map(const std::string &path, map_snapshot &snapshot)
         const std::string::size_type separator = line.find('=');
         if (separator == std::string::npos)
             continue;
-        const std::string username = lower_copy(normalise_auth_username(
-            trim_copy(line.substr(0, separator))));
         const int group = parse_group(line.substr(separator + 1));
-        if (!username.empty() && group >= 0)
+        if (group < 0)
+            continue;
+        const std::string raw = trim_copy(line.substr(0, separator));
+        // Match the configured placeholder literally, before stripping
+        // domain qualifiers. DOMAIN\unknown is not the anonymous policy.
+        if (lower_copy(raw) == unknown_label) {
+            snapshot.unknown_group = group;
+            continue;
+        }
+        const std::string username = lower_copy(normalise_auth_username(raw));
+        if (!username.empty())
             snapshot.users[username] = group;
     }
 }
 
 void read_user_policy(const std::string &path,
-    std::unordered_set<std::string> &target)
+    std::unordered_set<std::string> &target, const std::string &unknown_label)
 {
     std::ifstream input(path.c_str());
     std::string line;
@@ -240,8 +284,13 @@ void read_user_policy(const std::string &path,
         std::istringstream fields(line);
         std::string identity;
         fields >> identity;
+        // Only a literal reserved name can affect all unidentified clients.
+        if (lower_copy(identity) == unknown_label) {
+            target.insert(unknown_label);
+            continue;
+        }
         identity = lower_copy(normalise_auth_username(identity));
-        if (!identity.empty() && identity != "-")
+        if (!identity.empty() && identity != "-" && identity != unknown_label)
             target.insert(identity);
     }
 }
@@ -495,7 +544,8 @@ void kontrol_identity_instance::refresh_maps(bool force)
         }
     }
     read_ip_map(ipgroups_path, *next);
-    read_user_map(usergroups_path, *next);
+    const std::string &unknown_label = unknown_user;
+    read_user_map(usergroups_path, *next, unknown_label);
     std::ifstream devices(devices_path.c_str());
     std::string line;
     while (std::getline(devices, line)) {
@@ -509,10 +559,10 @@ void kontrol_identity_instance::refresh_maps(bool force)
     }
     read_user_policy(
         "/usr/local/etc/e2guardian/lists/authplugins/exceptionuserlist",
-        next->exception_users);
+        next->exception_users, unknown_label);
     read_user_policy(
         "/usr/local/etc/e2guardian/lists/authplugins/banneduserlist",
-        next->banned_users);
+        next->banned_users, unknown_label);
     std::atomic_store(&maps, std::shared_ptr<const map_snapshot>(next));
     last_map_refresh.store(now);
 }
@@ -544,7 +594,7 @@ int kontrol_identity_instance::init(void *args)
     devices_path = trim_copy(cv["devices_file"].toCharArray());
     if (devices_path.empty())
         devices_path = "/var/etc/kontrol-id/iot-devices.tsv";
-    unknown_user = cv["unknown_user"].toCharArray();
+    unknown_user = lower_copy(trim_copy(cv["unknown_user"].toCharArray()));
     if (unknown_user.empty())
         unknown_user = "unknown";
     unknown_action = lower_copy(trim_copy(cv["unknown_action"].toCharArray()));
@@ -624,7 +674,7 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
             if (getsockname(peercon.getFD(), reinterpret_cast<sockaddr *>(&local), &length) == 0 &&
                 local.sin_family == AF_INET && inet_ntop(AF_INET, &local.sin_addr, address, sizeof(address)) &&
                 device->second.local_ip == address) {
-                username = device->second.name;
+                username = lower_copy(device->second.name);
                 authrec.user_name = username;
                 authrec.user_source = "iot-device";
                 authrec.group_source = device->second.group;
@@ -678,13 +728,15 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
         }
     }
 
-    if (lower_copy(username) != lower_copy(unknown_user))
+    if (lower_copy(username) == unknown_user)
+        username = unknown_user;
+    else
         username = normalise_auth_username(username);
     if (username.empty())
         username = unknown_user;
     authrec.user_name = username;
     authrec.user_source = source;
-    authrec.is_authed = lower_copy(username) != lower_copy(unknown_user);
+    authrec.is_authed = username != unknown_user;
     is_real_user = true;
     const std::string requested = header.getLogUrl(true, peercon.isSsl()).toCharArray();
     if (action == "portal" && kontrol_portal::is_request(requested,
@@ -692,7 +744,17 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
         authrec.user_source = "identity-portal";
         return E2AUTH_OK_NOPERSIST;
     }
-    if (!authrec.is_authed && (mobile || identity_required || network_required) && action == "portal") {
+    // A banned placeholder is denied by determineGroup, even on a source
+    // with a content exception. Keep the login endpoint reachable above.
+    if (!authrec.is_authed && (mobile || identity_required || network_required) &&
+        action == "portal" && !(snapshot && snapshot->banned_users.count(unknown_user))) {
+        // Redirects precede determineGroup(). Use the same anonymous
+        // policy for attribution, without granting access.
+        const int mapped = snapshot ? lookup_unknown_group(*snapshot,
+            lookup_ip_group(*snapshot, current_client_ip)) : -1;
+        authrec.group_source = mapped >= 0 ? "portal-policy" : "def";
+        if (mapped >= 0)
+            authrec.filter_group = mapped;
         username = portal_url;
         if (mobile) username += "?mobile=1";
         username += username.find('?') == std::string::npos ? "?url=" : "&url=";
@@ -711,144 +773,82 @@ int kontrol_identity_instance::determineGroup(std::string &user,
     if (!snapshot)
         return E2AUTH_NOMATCH;
 
+    const bool device = check.authrec && check.authrec->user_source == "iot-device";
+    const bool unidentified = !device && lower_copy(user) == unknown_user;
+    const std::string key = unidentified ? unknown_user :
+        lower_copy(normalise_auth_username(user));
+    const bool portal = check.authrec && check.authrec->user_source == "identity-portal";
+    const bool banned = !key.empty() && snapshot->banned_users.count(key);
+    const bool deny_unknown = unidentified && unknown_action == "deny" &&
+        !(snapshot->network_enabled && snapshot->network_scope.requires_identity(current_client_ip)) &&
+        snapshot->identity_scope.requires_identity(current_client_ip);
+
+    // Choose the group independently of admission, so denied requests keep
+    // their actual group. An identified but unmapped user never inherits
+    // the anonymous policy. A registered device has its own identity.
     int group = -1;
-    int device_group = -1;
-    bool user_exception = false;
     std::string source;
-    const std::string normalized_user = lower_copy(normalise_auth_username(user));
-    if (!normalized_user.empty() && normalized_user != lower_copy(unknown_user)) {
-        if (snapshot->banned_users.find(normalized_user) !=
-            snapshot->banned_users.end()) {
-            check.isBlocked = true;
-            check.isItNaughty = true;
-            check.blocktype = 0;
-            check.message_no = check.log_message_no = 9102;
-            check.whatIsNaughty = o.language_list.getTranslation(9102);
-            check.whatIsNaughtyLog = check.whatIsNaughty;
-            check.whatIsNaughtyCategories = o.language_list.getTranslation(9103);
-            check.whatIsNaughtyDisplayCategories = check.whatIsNaughtyCategories;
-            group = get_default(!check.request_header->isProxyRequest) - 1;
-            if (group < 0)
-                group = 0;
-            source = "banned-user";
-        } else {
-            user_exception = snapshot->exception_users.count(normalized_user) != 0;
-            if (check.authrec && check.authrec->user_source == "iot-device") {
-                // Keep the registered group for logging and let IP bans run first.
-                device_group = check.authrec->filter_group;
-                if (device_group < 0)
-                    return -1;
-            } else if (user_exception) {
-                group = get_default(!check.request_header->isProxyRequest) - 1;
-                if (group < 0)
-                    group = 0;
-                source = "exception-user";
-            }
-        }
-    }
-    if (!normalized_user.empty() && normalized_user != lower_copy(unknown_user)) {
-        if (group < 0 && device_group < 0) {
-            const std::unordered_map<std::string, int>::const_iterator found =
-                snapshot->users.find(normalized_user);
-            if (found != snapshot->users.end()) {
-                group = found->second;
-                source = "identity";
-            }
-        }
-    }
-
-    uint32_t address = 0;
-    if (group < 0 && parse_ipv4(current_client_ip, address)) {
-        const std::unordered_map<uint32_t, int>::const_iterator exact =
-            snapshot->exact.find(address);
-        if (exact != snapshot->exact.end()) {
-            group = exact->second;
-        } else {
-            for (std::vector<network_entry>::const_iterator it =
-                    snapshot->networks.begin(); it != snapshot->networks.end(); ++it) {
-                if ((address & it->mask) == it->network) {
-                    group = it->group;
-                    break;
-                }
-            }
-            if (group < 0) {
-                for (std::vector<range_entry>::const_iterator it =
-                        snapshot->ranges.begin(); it != snapshot->ranges.end(); ++it) {
-                    if (address >= it->first && address <= it->last) {
-                        group = it->group;
-                        break;
-                    }
-                }
-            }
-        }
-        if (group != -1)
-            source = "ip";
-    }
-
-    if (group == kExceptionGroup || group == kBannedGroup) {
-        check.filtergroup = filter_group;
-        if (group == kExceptionGroup) {
-            check.isexception = true;
-            check.isException = true;
-            check.special_exception_ip = true;
-            check.nomitm = true;
-            check.automitm = false;
-        } else {
-            check.isBlocked = true;
-            check.isItNaughty = true;
-            check.special_banned_ip = true;
-        }
-        return E2AUTH_NOGROUP;
-    }
-
-    if (device_group >= 0) {
-        group = device_group;
+    if (device) {
+        group = check.authrec->filter_group;
+        if (group < 0)
+            return -1;
         source = "iot-device";
+    } else if (!unidentified && !key.empty()) {
+        const auto found = snapshot->users.find(key);
+        if (found != snapshot->users.end()) {
+            group = found->second;
+            source = "identity";
+        }
     }
-    if (user_exception && !check.isBlocked && !check.isItNaughty && !check.special_banned_ip) {
-        check.isexception = true;
-        check.isException = true;
-        check.nomitm = true;
-        check.automitm = false;
-        source = "exception-user";
+    // The native pre-auth storyboard has already rejected IP bans. Keep
+    // support for legacy special entries in the IP-to-group map too.
+    const int by_ip = (group < 0 || snapshot->special_ip_entries) ?
+        lookup_ip_group(*snapshot, current_client_ip) : -1;
+    if (by_ip == kBannedGroup) {
+        check.isBlocked = check.isItNaughty = check.special_banned_ip = true;
+        check.filtergroup = filter_group;
+        return E2AUTH_NOGROUP;
     }
     if (group < 0) {
-        const int configured_default = get_default(!check.request_header->isProxyRequest);
-        if (configured_default > 0) {
-            group = configured_default - 1;
-            source = "default";
-        }
+        group = unidentified ? lookup_unknown_group(*snapshot, by_ip) : by_ip;
+        source = unidentified && snapshot->unknown_group >= 0 ? "unknown-user" : "ip";
     }
-    if (group < 0)
-        return E2AUTH_NOGROUP;
+
+    if (group < 0) {
+        const int configured_default = get_default(!check.request_header->isProxyRequest);
+        // Explicit listeners may only have the engine default supplied by
+        // doAuth. Returning NOGROUP here would skip bans and Deny access.
+        group = configured_default > 0 ? configured_default - 1 : filter_group;
+        source = "default";
+        if (group < 0 || group >= o.filter_groups)
+            return -1;
+    }
 
     filter_group = group;
     check.filtergroup = group;
     check.user = user;
-    // The login endpoint must remain reachable through an explicit proxy.
-    // The exact portal origin/path was checked in identify(); this does not
-    // exempt other Internet destinations or override banned users/IPs.
-    if (check.authrec != NULL && check.authrec->user_source == "identity-portal" &&
-        !check.isBlocked && !check.isItNaughty) {
-        check.isexception = true;
-        check.isException = true;
-        check.nomitm = true;
-        check.automitm = false;
-        source = "identity-portal";
-    }
-    if (normalized_user == lower_copy(unknown_user) && unknown_action == "deny" &&
-        !(snapshot->network_enabled && snapshot->network_scope.requires_identity(current_client_ip)) &&
-        snapshot->identity_scope.requires_identity(current_client_ip)) {
-        check.isBlocked = true;
-        check.isItNaughty = true;
+    // A content exception is not an authentication method. Only the exact
+    // login endpoint may be visited to replace a banned anonymous identity.
+    if ((banned && !(unidentified && portal)) || deny_unknown) {
+        check.isexception = check.isException = false;
+        check.isBlocked = check.isItNaughty = true;
         check.blocktype = 0;
-        // Use the native catalog selected by Reports & Logs, just as the
-        // engine does for its other block reasons. Identification is not auth.
-        check.message_no = check.log_message_no = 9100;
-        check.whatIsNaughty = o.language_list.getTranslation(9100);
+        const int message = banned ? 9102 : 9100;
+        check.message_no = check.log_message_no = message;
+        check.whatIsNaughty = o.language_list.getTranslation(message);
         check.whatIsNaughtyLog = check.whatIsNaughty;
-        check.whatIsNaughtyCategories = o.language_list.getTranslation(9101);
+        check.whatIsNaughtyCategories = o.language_list.getTranslation(message + 1);
         check.whatIsNaughtyDisplayCategories = check.whatIsNaughtyCategories;
+        source = banned ? "banned-user" : "unidentified";
+    } else if (!check.isBlocked && !check.isItNaughty && !check.special_banned_ip) {
+        const bool except_user = !key.empty() && snapshot->exception_users.count(key);
+        if (portal || except_user || check.identity_ip_exception || by_ip == kExceptionGroup) {
+            check.isexception = check.isException = true;
+            check.identity_content_exception = true;
+            check.nomitm = true;
+            check.automitm = false;
+            source = portal ? "identity-portal" : (except_user ? "exception-user" : "exception-ip");
+        }
     }
     if (check.authrec != NULL) {
         check.authrec->filter_group = group;

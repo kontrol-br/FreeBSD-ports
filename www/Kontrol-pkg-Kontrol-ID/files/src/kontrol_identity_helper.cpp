@@ -50,11 +50,17 @@ std::string trim(std::string value) {
     return value;
 }
 
-bool parse_bool(const std::string &value, bool fallback) {
-    std::string v = value;
+// The reserved unknown label is restricted to ASCII. Normalize legacy
+// cached spellings before deciding whether a portal session is needed.
+std::string lower_ascii(std::string v) {
     std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
+    return v;
+}
+
+bool parse_bool(const std::string &value, bool fallback) {
+    const std::string v = lower_ascii(value);
     if (v == "1" || v == "yes" || v == "true" || v == "on") return true;
     if (v == "0" || v == "no" || v == "false" || v == "off") return false;
     return fallback;
@@ -118,7 +124,7 @@ struct Config {
         config.positive_ttl = parse_int(value("positive_ttl", "300"), 300, 5, 86400);
         config.negative_ttl = parse_int(value("negative_ttl", "30"), 30, 1, 3600);
         config.stale_ttl = parse_int(value("stale_ttl", "900"), 900, 0, 86400);
-        config.unknown_user = value("unknown_user", "unknown");
+        config.unknown_user = lower_ascii(trim(value("unknown_user", "unknown")));
         config.database = value("database", config.database);
         config.ca_file = value("ca_file", config.ca_file);
         config.client_cert = value("client_cert", config.client_cert);
@@ -200,7 +206,7 @@ public:
         sqlite3_bind_text(statement, 1, ip.c_str(), -1, SQLITE_TRANSIENT);
         std::optional<Identity> result;
         if (sqlite3_step(statement) == SQLITE_ROW) {
-            result = Identity{column(statement, 0), column(statement, 1),
+            result = Identity{lower_ascii(column(statement, 0)), column(statement, 1),
                               sqlite3_column_int64(statement, 2), sqlite3_column_int64(statement, 3)};
         }
         sqlite3_finalize(statement);
@@ -1051,7 +1057,7 @@ int run_lookup(const Config &config, Database &database, const Request &request)
     // certificate/hostname verification, then cache the administrator's ID in
     // the normal fast path. No additional network call or per-request query.
     if (result.endpoint_verified && valid_registered_id(endpoint->registered_id)) {
-        Identity identity{endpoint->registered_id, "registered-id", now + config.positive_ttl,
+        Identity identity{lower_ascii(endpoint->registered_id), "registered-id", now + config.positive_ttl,
                           now + config.positive_ttl + config.stale_ttl};
         database.store(request.ip, identity, "identified-registered-id", "");
         database.touch_endpoint(endpoint->cert_sha256, now);
@@ -1059,7 +1065,7 @@ int run_lookup(const Config &config, Database &database, const Request &request)
         return 0;
     }
     if (!result.username.empty()) {
-        Identity identity{result.username, "winrm", now + config.positive_ttl,
+        Identity identity{lower_ascii(result.username), "winrm", now + config.positive_ttl,
                           now + config.positive_ttl + config.stale_ttl};
         database.store(request.ip, identity, "identified", "");
         database.touch_endpoint(endpoint->cert_sha256, now);
@@ -1080,9 +1086,7 @@ int run_lookup(const Config &config, Database &database, const Request &request)
      * The unknown-user policy is reserved for endpoints for which neither a
      * logged-on user nor an enrolled hostname can be established. */
     if (result.endpoint_verified && valid_hostname(endpoint->hostname)) {
-        std::string hostname = endpoint->hostname;
-        std::transform(hostname.begin(), hostname.end(), hostname.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const std::string hostname = lower_ascii(endpoint->hostname);
         /* A hostname is a safe machine identity, but it must not suppress a
          * new user lookup for the full positive-user TTL after a transient
          * WinRM failure. */

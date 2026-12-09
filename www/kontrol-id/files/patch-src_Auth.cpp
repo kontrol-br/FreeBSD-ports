@@ -1,9 +1,14 @@
 --- src/Auth.cpp.orig	2026-10-31 22:00:00 UTC
 +++ src/Auth.cpp
-@@ -19,4 +19,10 @@
+@@ -19,4 +19,15 @@
  #include <algorithm>
  #include <cctype>
 +#include <atomic>
++#include <climits>
++#include <locale.h>
++#include <wchar.h>
++#include <wctype.h>
++#include <xlocale.h>
 +#include <fstream>
 +#include <memory>
 +#include <mutex>
@@ -11,13 +16,13 @@
 +#include <unordered_set>
  #include <arpa/inet.h>
 +#include <time.h>
-@@ -36,1 +41,5 @@
+@@ -36,1 +47,5 @@
  extern authcreate_t PF_basic_create;
 +extern authcreate_t kontrol_negotiate_create;
 +extern authcreate_t kontrol_ntlm_create;
 +extern authcreate_t kontrol_basic_create;
 +extern authcreate_t kontrol_identity_create;
-@@ -73,1 +83,91 @@
+@@ -73,1 +88,91 @@
  }
 +
 +struct kontrol_user_policy_snapshot
@@ -109,7 +114,36 @@
 +    }
 +    return 0;
 +}
-@@ -163,2 +259,18 @@
+@@ -94,4 +199,26 @@
+     result = trim_copy(result);
+-
+-    return result;
++
++    // Apply policy casing only after credentials have been verified. The
++    // common ASCII path avoids conversions and process-wide locale changes.
++    if (std::all_of(result.begin(), result.end(), [](unsigned char c) { return c < 128; }))
++        return lowercase_copy(result);
++    static locale_t utf8 = newlocale(LC_CTYPE_MASK, "C.UTF-8", nullptr);
++    if (!utf8)
++        return lowercase_copy(result);
++    std::string folded;
++    folded.reserve(result.size());
++    mbstate_t in = {}, out = {};
++    for (size_t pos = 0; pos < result.size();) {
++        wchar_t wc;
++        size_t n = mbrtowc_l(&wc, result.data() + pos, result.size() - pos, &in, utf8);
++        if (n == 0 || n > result.size() - pos)
++            return lowercase_copy(result);
++        char bytes[MB_LEN_MAX];
++        size_t count = wcrtomb_l(bytes, towlower_l(wc, utf8), &out, utf8);
++        if (count == static_cast<size_t>(-1))
++            return lowercase_copy(result);
++        folded.append(bytes, count);
++        pos += n;
++    }
++    return folded;
+ }
+@@ -163,2 +290,18 @@
      user = u.toCharArray(); // also pass back to ConnectionHandler, so appears lowercase in logs
 +    const int user_policy = apply_kontrol_user_policy(user, cm);
 +    if (user_policy != 0) {
@@ -128,7 +162,7 @@
 +        return E2AUTH_OK;
 +    }
      std::string entry_function_name;
-@@ -272,1 +384,17 @@
+@@ -272,1 +415,17 @@
 +    if (plugname == "kontrol-basic") {
 +        return kontrol_basic_create(cv);
 +    }
