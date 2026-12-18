@@ -1,6 +1,6 @@
 PORTNAME=	pfSense
-DISTVERSION=	2.9.0
-PORTREVISION=	2
+DISTVERSION=	2.9.2
+PORTREVISION=	0
 CATEGORIES=	security
 MASTER_SITES=	# empty
 DISTFILES=	# empty
@@ -58,8 +58,8 @@ RUN_DEPENDS=	bind-tools>=0:dns/bind-tools \
 		${PHP_PKGNAMEPREFIX}phpseclib>=0:security/phpseclib@${PHP_FLAVOR} \
 		pfSense-Status_Monitoring${PHP_PKGNAMESUFFIX}>=0:sysutils/pfSense-Status_Monitoring@${PHP_FLAVOR} \
 		pfSense-composer-deps>=0:devel/pfSense-composer-deps \
-		pfSense-repo>=0:sysutils/pfSense-repo \
-		pfSense-upgrade>=0:sysutils/pfSense-upgrade \
+		pfSense-repo>=2.9.2:sysutils/pfSense-repo \
+		pfSense-upgrade>=2.9.2:sysutils/pfSense-upgrade \
 		pftop>=0:sysutils/pftop \
 		qstats>=0:sysutils/qstats \
 		radvd>=0:net/radvd \

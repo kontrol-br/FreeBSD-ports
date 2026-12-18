@@ -1,8 +1,8 @@
 # $FreeBSD$
 
 PORTNAME=	Kontrol-repo
-DISTVERSION=	2.9.0
-PORTREVISION=	8
+DISTVERSION=	2.9.2
+PORTREVISION=	0
 CATEGORIES=	sysutils
 MASTER_SITES=	# empty
 DISTFILES=	# empty
@@ -13,7 +13,7 @@ COMMENT=	Setup Kontrol pkg(8) repositories
 
 LICENSE=	APACHE20
 
-RUN_DEPENDS=	Kontrol-upgrade>=2.9.0_13:sysutils/pfSense-upgrade
+RUN_DEPENDS=	Kontrol-upgrade>=2.9.2:sysutils/pfSense-upgrade
 
 NO_MTREE=	yes
 
@@ -99,7 +99,7 @@ DEFAULT_ALTABI=	${OPSYS:tl}:${OSREL:C/\..*//}:${ALTABI_ARCH}
 # .osversion file; using the build jail's OSVERSION would make rollback
 # repositories advertise the current FreeBSD major.
 Kontrol-repo_OSVERSION=		1600014
-Kontrol-repo-previous_OSVERSION=	1500000
+Kontrol-repo-previous_OSVERSION=	1600014
 Kontrol-repo-backport_OSVERSION=	1400000
 
 .if defined(PKG_REPO_BRANCH_BACKPORT_${ARCH}) && !empty(PKG_REPO_BRANCH_BACKPORT_${ARCH})
@@ -108,7 +108,7 @@ PKG_REPO_BRANCH_BACKPORT=${PKG_REPO_BRANCH_BACKPORT_${ARCH}}
 .if defined(PKG_REPO_BRANCH_RELEASE_${ARCH}) && !empty(PKG_REPO_BRANCH_RELEASE_${ARCH})
 PKG_REPO_BRANCH_RELEASE=${PKG_REPO_BRANCH_RELEASE_${ARCH}}
 .endif
-PKG_REPO_BRANCH_PREVIOUS?=	v2_8_1
+PKG_REPO_BRANCH_PREVIOUS?=	v2_9_0
 PKG_REPO_BRANCH_BACKPORT?=	v2_7_2
 .if defined(PKG_REPO_SERVER_RELEASE_${ARCH}) && !empty(PKG_REPO_SERVER_RELEASE_${ARCH})
 PKG_REPO_SERVER_RELEASE=${PKG_REPO_SERVER_RELEASE_${ARCH}}
