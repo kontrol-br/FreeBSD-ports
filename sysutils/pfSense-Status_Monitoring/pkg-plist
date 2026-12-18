@@ -1,4 +1,5 @@
 /etc/inc/priv/%%PORTNAME%%.priv.inc
+Kontrol/include/www/status_monitoring.inc
 www/status_monitoring.php
 www/rrd_fetch_json.php
 share/pfSense/menu/%%PORTNAME%%.xml

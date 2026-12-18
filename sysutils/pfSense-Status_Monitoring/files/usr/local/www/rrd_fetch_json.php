@@ -26,19 +26,11 @@
 $nocsrf = true;
 
 require("guiconfig.inc");
+require_once("status_monitoring.inc");
 
 //TODO security/validation checks
 
 $rrd_location = "/var/db/rrd/";
-
-/* Check if an RRD file exists */
-function monitoring_rrd_check($name) {
-	global $rrd_location;
-	if (file_exists($rrd_location . basename($name))) {
-		return true;
-	}
-	return false;
-}
 
 //lookup end time based on resolution (ensure resolution interval)
 $resolutionLookup = array(

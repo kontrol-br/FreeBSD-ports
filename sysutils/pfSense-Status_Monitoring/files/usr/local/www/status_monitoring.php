@@ -28,6 +28,7 @@
 require("guiconfig.inc");
 require_once("filter.inc");
 require("shaper.inc");
+require_once("status_monitoring.inc");
 
 /*
  * Check user privileges to test if the user is allowed to disable graphing / reset data.
@@ -40,42 +41,15 @@ phpsession_end();
 
 $saveclass = 'success';
 
-function createOptions($dropdown) {
-	echo 'var newOptions = {' . "\n";
-	$terms = count($dropdown);
-	foreach ($dropdown as $key => $val) {
-		$terms--;
-		$str = '"' . $key . '" : "' . $val . '"';
-		if ($terms) {  $str .= ",\n"; }
-		echo "\t\t\t\t\t" . $str;
-	}
-	echo "\n\t\t\t\t" . '};' . "\n";
-}
+global $rrd_time_periods, $rrd_resolutions, $rrd_graph_types, $rrd_inverts, $rrd_refresh_intervals;
+global $databases, $system, $packets, $quality, $traffic, $captiveportal, $ntpd, $queues, $queuedrops, $dhcpd, $vpnusers, $wireless, $cellular;
 
-//grab rrd filenames
-$home = getcwd();
-$rrddbpath = "/var/db/rrd/";
-chdir($rrddbpath);
-$databases = glob("*.rrd");
-chdir($home);
-
-function createSlug($string) {
-
-    //Make alphanumeric (removes all other characters)
-    $string = preg_replace("/[^a-zA-Z0-9_\s-]/", "", $string);
-    //Clean up multiple dashes or whitespaces
-    $string = preg_replace("/[\s-]+/", " ", $string);
-    //Convert whitespaces and underscore to dash
-    $string = preg_replace("/[\s_]/", "-", $string);
-
-    return $string;
-
-}
+get_rrd_databases();
 
 if(!empty($_POST['view-title'])) {
-	$view_title = createSlug($_POST['view-title']);
+	$view_title = create_rrd_slug($_POST['view-title']);
 } else {
-	$view_title = !empty($_GET['view']) ? createSlug($_GET['view']) : 'default';
+	$view_title = !empty($_GET['view']) ? create_rrd_slug($_GET['view']) : 'default';
 }
 
 $changedesc = gettext("Status: Monitoring:") . " ";
@@ -118,23 +92,29 @@ if(strpos(config_get_path('rrd/category', ""), '&resolution') === false) {
 	write_config(gettext("Status: Monitoring: updated old configuration."));
 }
 
-//save settings for current view
-if ($_POST['save-view']) {
+/* Validate submitted data before storing operations */
+if ($_POST['save-view'] ||
+    $_POST['add-view']) {
+	$input_errors = validate_rrd_options($_POST);
+}
 
+//save settings for current view
+if ($_POST['save-view'] &&
+    empty($input_errors)) {
 	$title = $view_title;
 
 	if (!empty(config_get_path('rrd/savedviews', []))) {
 		if($title == "default") {
-			config_set_path('rrd/category', "left=".$_POST['graph-left']."&right=".$_POST['graph-right']."&timePeriod=".$_POST['time-period']."&resolution=".$_POST['resolution']."&startDate=".$_POST['start-date']."&endDate=".$_POST['end-date']."&startTime=".$_POST['start-time']."&endTime=".$_POST['end-time']."&graphtype=".$_POST['graph-type']."&invert=".$_POST['invert']."&refresh-interval=".$_POST['refresh-interval']);
+			config_set_path('rrd/category', make_rrd_query($_POST));
 		} else {
 			foreach (config_get_path('rrd/savedviews', []) as $key => $view) {
-				if($title == createSlug($view['title'])) {
-					config_set_path("rrd/savedviews/{$key}/category", "left=".$_POST['graph-left']."&right=".$_POST['graph-right']."&timePeriod=".$_POST['time-period']."&resolution=".$_POST['resolution']."&startDate=".$_POST['start-date']."&endDate=".$_POST['end-date']."&startTime=".$_POST['start-time']."&endTime=".$_POST['end-time']."&graphtype=".$_POST['graph-type']."&invert=".$_POST['invert']."&refresh-interval=".$_POST['refresh-interval']);
+				if($title == create_rrd_slug($view['title'])) {
+					config_set_path("rrd/savedviews/{$key}/category", make_rrd_query($_POST));
 				}
 			}
 		}
 	} else {
-		config_set_path('rrd/category', "left=".$_POST['graph-left']."&right=".$_POST['graph-right']."&timePeriod=".$_POST['time-period']."&resolution=".$_POST['resolution']."&startDate=".$_POST['start-date']."&endDate=".$_POST['end-date']."&startTime=".$_POST['start-time']."&endTime=".$_POST['end-time']."&graphtype=".$_POST['graph-type']."&invert=".$_POST['invert']."&refresh-interval=".$_POST['refresh-interval']);
+		config_set_path('rrd/category', make_rrd_query($_POST));
 	}
 
 	write_config(gettext("Status Monitoring View Updated"));
@@ -142,9 +122,12 @@ if ($_POST['save-view']) {
 }
 
 //add a new view and make sure the string isn't empty
-if ($_POST['add-view'] && !empty($view_title) && strtolower($view_title) != "default") {
+if ($_POST['add-view'] &&
+    empty($input_errors) &&
+    !empty($view_title) &&
+    (strtolower($view_title) != "default")) {
 	$title = $view_title;
-	$values = "left=".$_POST['graph-left']."&right=".$_POST['graph-right']."&timePeriod=".$_POST['time-period']."&resolution=".$_POST['resolution']."&startDate=".$_POST['start-date']."&endDate=".$_POST['end-date']."&startTime=".$_POST['start-time']."&endTime=".$_POST['end-time']."&graphtype=".$_POST['graph-type']."&invert=".$_POST['invert']."&refresh-interval=".$_POST['refresh-interval'];
+	$values = make_rrd_query($_POST);
 	$key = "view" . count(config_get_path('rrd/savedviews', []));
 	config_set_path("rrd/savedviews/{$key}", ['title' => $title, 'category' => $values]);
 	write_config(gettext("Status Monitoring View Added"));
@@ -166,7 +149,7 @@ if ($_POST['remove-view']) {
 			$view_count = 0;
 
 			foreach (config_get_path('rrd/savedviews', []) as $key => $view) {
-				if (createSlug($view['title']) !== $title) {
+				if (create_rrd_slug($view['title']) !== $title) {
 					$view_key = "view" . $view_count;
 					$savedviews[$view_key] = array('title' => $view['title'], 'category' => $view['category']);
 					$view_count++;
@@ -191,157 +174,13 @@ if (!empty(config_get_path('rrd/savedviews', []))) {
 		$pconfig['category'] = config_get_path('rrd/category', "");
 	} else {
 		foreach (config_get_path('rrd/savedviews', []) as $key => $view) {
-			if ($view_title === createSlug($view['title'])) {
+			if ($view_title === create_rrd_slug($view['title'])) {
 				$pconfig['category'] =  $view['category'];
 			}
 		}
 	}
 } else {
 	$pconfig['category'] = config_get_path('rrd/category', "");
-}
-
-$system = $packets = $quality = $traffic = $captiveportal = $ntpd = $queues = $queuedrops = $dhcpd = $vpnusers = $wireless = $cellular = [];
-
-//populate arrays for dropdowns based on rrd filenames
-foreach ($databases as $db) {
-
-	$db_name = substr($db, 0, -4);
-	$db_arr = explode("-", $db_name);
-
-	if ($db_arr[0] === "system") {
-
-		switch($db_arr[1]) {
-			case "states":
-				$system[$db_name] = "States";
-				break;
-			case "memory":
-				$system[$db_name] = "Memory";
-				break;
-			case "processor":
-				$system[$db_name] = "Processor";
-				break;
-			case "mbuf":
-				$system[$db_name] = "Mbuf Clusters";
-				break;
-			case "sensors":
-				$system[$db_name] = "Thermal Sensors";
-				break;
-			default:
-				$system[$db_name] = $db_arr[1];
-				break;
-		}
-
-	}
-
-	if ($db_arr[1] === "traffic") {
-
-		$friendly = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-
-		if (empty($friendly)) {
-			if (substr($db_arr[0], 0, 5) === "ovpns") {
-				foreach (config_get_path('openvpn/openvpn-server', []) as $setting) {
-					if (empty($setting)) {
-						continue;
-					}
-					if ($setting['vpnid'] === substr($db_arr[0],5)) {
-						$friendly = "OpenVPN Server: " . htmlspecialchars($setting['description']);
-					}
-				}
-				if (empty($friendly)) {
-					$friendly = "OpenVPN Server: " . $db_arr[0];
-				}
-			} else {
-				$friendly = $db_arr[0];
-			}
-		}
-
-		$traffic[$db_name] = $friendly;
-
-	}
-
-	if ($db_arr[1] === "packets") {
-
-		$friendly = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-
-		if (empty($friendly)) {
-			if (substr($db_arr[0], 0, 5) === "ovpns") {
-				foreach (config_get_path('openvpn/openvpn-server', []) as $setting) {
-					if (empty($setting)) {
-						continue;
-					}
-					if ($setting['vpnid'] === substr($db_arr[0],5)) {
-						$friendly = "OpenVPN Server: " . htmlspecialchars($setting['description']);
-					}
-				}
-				if (empty($friendly)) {
-					$friendly = "OpenVPN Server: " . $db_arr[0];
-				}
-			} else {
-				$friendly = $db_arr[0];
-			}
-		}
-
-		$packets[$db_name] = $friendly;
-
-	}
-
-	if ($db_arr[1] === "quality") {
-		$quality[$db_name] = $db_arr[0];
-	}
-
-	if ($db_arr[1] === "wireless") {
-		$wireless[$db_name] = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-	}
-
-	if ($db_arr[1] === "cellular") {
-		$cellular[$db_name] = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-	}
-
-	if ($db_arr[1] === "queues") {
-		$queues[$db_name] = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-	}
-
-	if ($db_arr[1] === "queuedrops") {
-		$queuedrops[$db_name] = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-	}
-
-	if ($db_arr[0] === "captiveportal") {
-		$captiveportal[$db_name] = $db_arr[1] . "-" . $db_arr[2]; //TODO make $db_arr[2] pretty
-	}
-
-	if ($db_arr[0] === "ntpd") {
-		$ntpd[$db_name] = "NTP";
-	}
-
-	if ($db_arr[1] === "dhcpd") {
-		$dhcpd[$db_name] = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-	}
-
-	if ($db_arr[1] === "vpnusers") {
-
-		$friendly = convert_friendly_interface_to_friendly_descr($db_arr[0]);
-
-		if (empty($friendly)) {
-			if (substr($db_arr[0], 0, 5) === "ovpns") {
-				foreach (config_get_path('openvpn/openvpn-server', []) as $setting) {
-					if (empty($setting)) {
-						continue;
-					}
-					if ($setting['vpnid'] === substr($db_arr[0],5)) {
-						$friendly = "OpenVPN Server: " . htmlspecialchars($setting['description']);
-					}
-				}
-				if (empty($friendly)) {
-					$friendly = "OpenVPN Server: " . $db_arr[0];
-				}
-			} else {
-				$friendly = $db_arr[0];
-			}
-		}
-
-		$vpnusers[$db_name] = $friendly;
-	}
-
 }
 
 // Get the configured options for Show/Hide monitoring settings panel.
@@ -365,6 +204,10 @@ if ($savemsg) {
 	print_info_box($savemsg, $saveclass);
 }
 
+if ($input_errors) {
+	print_input_errors($input_errors);
+}
+
 $tab_array = array();
 $active_tab = false;
 
@@ -378,10 +221,10 @@ $tab_array[] = array(gettext("Default"), $active_tab, "/status_monitoring.php?vi
 
 foreach (config_get_path('rrd/savedviews', []) as $key => $view) {
 	$active_tab = false;
-	if ($view_title == createSlug($view['title'])) {
+	if ($view_title == create_rrd_slug($view['title'])) {
 		$active_tab = true;
 	}
-	$view_slug = "/status_monitoring.php?view=" . createSlug($view['title']);
+	$view_slug = "/status_monitoring.php?view=" . create_rrd_slug($view['title']);
 	$tab_array[] = array(htmlspecialchars($view['title']), $active_tab, $view_slug);
 }
 
@@ -513,55 +356,27 @@ display_top_tabs($tab_array);
 					Options
 				</label>
 				<div class="col-sm-2">
-					<select class="form-control" id="time-period" name="time-period">
-						<option value="-4y">4 Years</option>
-						<option value="-1y">1 Year</option>
-						<option value="-3m">3 Months</option>
-						<option value="-1m">1 Month</option>
-						<option value="-1w">1 Week</option>
-						<option value="-2d">2 Days</option>
-						<option value="-1d" selected>1 Day</option>
-						<option value="-8h">8 Hours</option>
-						<option value="-1h">1 Hour</option>
-						<option value="custom">Custom</option>
-					</select>
+					<?php print_rrd_select('time-period', $rrd_time_periods, '-1d'); ?>
 
 					<span class="help-block">Time Period</span>
 				</div>
 				<div class="col-sm-2">
-					<select class="form-control" id="resolution" name="resolution">
-						<option value="86400">1 Day</option>
-						<option value="3600">1 Hour</option>
-						<option value="300" selected>5 Minutes</option>
-						<option value="60" disabled>1 Minute</option>
-					</select>
+					<?php print_rrd_select('resolution', $rrd_resolutions, '300', ['60'], ['highest']); ?>
 
 					<span class="help-block">Resolution</span>
 				</div>
 				<div class="col-sm-2">
-					<select class="form-control" id="graph-type" name="graph-type">
-						<option value="area">Area</option>
-						<option value="bar">Bar</option>
-						<option value="line" selected>Line</option>
-					</select>
+					<?php print_rrd_select('graph-type', $rrd_graph_types, 'line'); ?>
 
 					<span class="help-block">Graph Type</span>
 				</div>
 				<div class="col-sm-2">
-					<select class="form-control" id="invert" name="invert">
-						<option value="true" selected>On</option>
-						<option value="false">Off</option>
-					</select>
+					<?php print_rrd_select('invert', $rrd_inverts, 'true'); ?>
 
 					<span class="help-block">Inverse</span>
 				</div>
 				<div class="col-sm-2">
-					<select class="form-control" data-toggle="tooltip" data-trigger="hover" data-placement="top" title="You must save this view for the refresh interval to take effect." id="refresh-interval" name="refresh-interval">
-						<option value="0" selected>Never</option>
-						<option value="60000">1 Minute</option>
-						<option value="300000">5 Minutes</option>
-						<option value="600000">10 Minutes</option>
-					</select>
+					<?php print_rrd_select('refresh-interval', $rrd_refresh_intervals, '0', [], [], 'Refresh interval only functions after saving the view'); ?>
 
 					<span class="help-block">Refresh Interval</span>
 				</div>
@@ -760,51 +575,51 @@ events.push(function() {
 		switch(this.value) {
 			case "system":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($system); ?>
+				<?php create_rrd_options($system); ?>
 				break;
 			case "traffic":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($traffic); ?>
+				<?php create_rrd_options($traffic); ?>
 				break;
 			case "packets":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($packets); ?>
+				<?php create_rrd_options($packets); ?>
 				break;
 			case "quality":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($quality); ?>
+				<?php create_rrd_options($quality); ?>
 				break;
 			case "captiveportal":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($captiveportal); ?>
+				<?php create_rrd_options($captiveportal); ?>
 				break;
 			case "ntpd":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($ntpd); ?>
+				<?php create_rrd_options($ntpd); ?>
 				break;
 			case "queues":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($queues); ?>
+				<?php create_rrd_options($queues); ?>
 				break;
 			case "queuedrops":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($queuedrops); ?>
+				<?php create_rrd_options($queuedrops); ?>
 				break;
 			case "dhcpd":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($dhcpd); ?>
+				<?php create_rrd_options($dhcpd); ?>
 				break;
 			case "vpnusers":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($vpnusers); ?>
+				<?php create_rrd_options($vpnusers); ?>
 				break;
 			case "wireless":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($wireless); ?>
+				<?php create_rrd_options($wireless); ?>
 				break;
 			case "cellular":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", false );
-				<?php createOptions($cellular); ?>
+				<?php create_rrd_options($cellular); ?>
 				break;
 			case "none":
 				$("#graph-" + categoryId[1]).empty().prop( "disabled", true );
@@ -900,7 +715,7 @@ events.push(function() {
 		return (Date.UTC(parts[3], parts[1]-1, parts[2], parts[4]) / 1000) - (ServerUTCOffset*3600);
 	}
 
-	function createSlug(string) {
+	function create_rrd_slug(string) {
 
 	    return string.toString()
 			.replace(/\s+/g, '-')       // Replace spaces with -
@@ -1052,11 +867,11 @@ events.push(function() {
 			}
 
 			if(currentOption[0] === "startDate") {
-				$( "#start-date" ).val(currentOption[1]);
+				$( "#start-date" ).val(decodeURIComponent(currentOption[1]));
 			}
 
 			if(currentOption[0] === "endDate") {
-				$( "#end-date" ).val(currentOption[1]);
+				$( "#end-date" ).val(decodeURIComponent(currentOption[1]));
 			}
 
 			if(currentOption[0] === "startTime") {
@@ -1087,7 +902,7 @@ events.push(function() {
 
 	}
 
-	applySettings("<?php echo $pconfig['category']; ?>");
+	applySettings(<?php echo json_encode($pconfig['category']); ?>);
 
 	$( "#add-view" ).click(function() {
 
@@ -1110,7 +925,7 @@ events.push(function() {
 			if(view_title == null){
 				break;
 			}
-	        var title_slug = createSlug(view_title);
+	        var title_slug = create_rrd_slug(view_title);
 
 	        if(jQuery.inArray(title_slug.toLowerCase(), current_titles) !== -1) {
 

@@ -1,6 +1,5 @@
 PORTNAME=	pfSense-Status_Monitoring
-PORTVERSION=	1.8
-PORTREVISION=	9
+PORTVERSION=	1.9
 CATEGORIES=	sysutils
 MASTER_SITES=	# empty
 PKGNAMESUFFIX=	${PHP_PKGNAMESUFFIX}
@@ -28,6 +27,9 @@ do-extract:
 do-install:
 	${MKDIR} ${STAGEDIR}/etc/inc/priv
 	${MKDIR} ${STAGEDIR}${PREFIX}/www
+	${MKDIR} ${STAGEDIR}${PREFIX}/Kontrol/include/www
+	${INSTALL_DATA} ${FILESDIR}${PREFIX}/Kontrol/include/www/status_monitoring.inc \
+		${STAGEDIR}${PREFIX}/Kontrol/include/www
 	${MKDIR} ${STAGEDIR}${PREFIX}/share/pfSense/menu
 	${INSTALL_DATA} ${FILESDIR}/etc/inc/priv/status_monitoring.priv.inc \
 		${STAGEDIR}/etc/inc/priv/${PORTNAME}.priv.inc
