@@ -1931,7 +1931,7 @@ function kontrol_id_restore_webgui_certificate(&$settings) {
 	return true;
 }
 
-function kontrol_id_ensure_portal_certificate() {
+function kontrol_id_ensure_portal_certificate($explicit_provisioning = false) {
 	global $cert_strict_values;
 
 	$settings = kontrol_id_get_settings();
@@ -1945,6 +1945,13 @@ function kontrol_id_ensure_portal_certificate() {
 			$result['restart_webgui'] = true;
 		}
 		kontrol_id_set_settings($settings);
+		return $result;
+	}
+
+	/* Both install and resync run before the service is enabled. Leave the
+	 * admin certificate alone until activation or explicit provisioning.
+	 * The opt-out path above still restores a previously managed certificate. */
+	if (!$explicit_provisioning && ($settings['enable'] ?? '') !== 'on') {
 		return $result;
 	}
 
@@ -2045,7 +2052,7 @@ function kontrol_id_prepare_secure_provisioning() {
 			config_set_path('system/webgui/port', $secure_port);
 		}
 		config_set_path('system/webgui/protocol', 'https');
-		$result = kontrol_id_ensure_portal_certificate();
+		$result = kontrol_id_ensure_portal_certificate(true);
 
 		$settings = kontrol_id_get_settings();
 		$ca = kontrol_id_extract_item(lookup_ca($settings['ca_ref'] ?? ''));
