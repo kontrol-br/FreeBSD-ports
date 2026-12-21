@@ -740,6 +740,28 @@ require_direct_upgrade_repo() {
 	fi
 }
 
+# A same-ABI upgrade retains the signed catalogues and pkg cache used by
+# stage 2. Do not require a cross-major file repository or fetch metadata.
+upgrade_cached_addons() {
+	local name current target installed available
+	installed=$(_pkg query -a '%n') || return 1
+	available=$(_pkg rquery -U -r "$product" -a '%n') || return 1
+	[ -n "$available" ] || return 1
+	for name in $installed; do
+		case "$name" in "${pkg_prefix}"*) ;; *) continue ;; esac
+		case "$name" in *[!A-Za-z0-9_.+-]*) return 1 ;; esac
+		printf '%s\n' "$available" | grep -Fxq "$name" || continue
+		current=$(_pkg query '%v' "$name") || return 1
+		target=$(_pkg rquery -U -r "$product" '%v' "$name") || return 1
+		[ -n "$current" ] && [ -n "$target" ] || return 1
+		[ "$(_pkg version -t "$current" "$target")" = '<' ] || continue
+		_exec "pkg_static upgrade -U -r $product $name" \
+		    "Updating $name from $current to $target" "" "" no_exit || return 1
+		[ "$(_pkg query '%v' "$name")" = "$target" ] || return 1
+	done
+	return 0
+}
+
 pkg_upgrade() {
 	# figure out which kernel variant is running
 	export kernel_pkg=$(_pkg query %n $(_pkg info \
@@ -1245,6 +1267,12 @@ EOF
 			rm -f /tmp/PHP_errors.log
 		fi
 
+		# Only cross-major transactions create a private offline repository.
+		# Record the source explicitly so a missing major-upgrade cache
+		# still fails closed on resume.
+		if [ -z "${is_pkg_locked}" ]; then
+			_pkg annotate -q -M ${kernel_pkg} same_abi_stage3 1 || _exit 1
+		fi
 		_pkg annotate -q -M ${kernel_pkg} next_stage 3
 		next_stage=3
 
@@ -1264,44 +1292,53 @@ EOF
 	fi
 
 	if [ "${next_stage}" = "3" ]; then
-		# The second reboot also reaches this code before interfaces are
-		# configured.  Finish add-on packages from the same local transaction.
-		offline_repo_enable osversion "${product}" || {
-			_echo "ERROR: Offline upgrade repository is missing at final stage"
-			_exit 1
-		}
+		if [ "$(_pkg annotate -q -S ${kernel_pkg} same_abi_stage3)" = 1 ]; then
+			upgrade_cached_addons || {
+				_echo "ERROR: Failed to finish same-ABI add-on upgrades"
+				_exit 1
+			}
+		else
+			# The second reboot also reaches this code before interfaces are
+			# configured.  Finish add-on packages from the same local transaction.
+			offline_repo_enable osversion "${product}" || {
+				_echo "ERROR: Offline upgrade repository is missing at final stage"
+				_exit 1
+			}
 
-		# Stage 2 keeps additional packages locked while base system and
-		# core packages are upgraded. Refresh only the local metadata before
-		# the final pass. pkg_update() also runs the remote repository setup
-		# helper, which is deliberately unavailable during early boot.
-		abi_setup
-		_exec "pkg_static update -f" \
-		    "Reloading offline repository for final upgrade stage" mute
+			# Stage 2 keeps additional packages locked while base system and
+			# core packages are upgraded. Refresh only the local metadata before
+			# the final pass. pkg_update() also runs the remote repository setup
+			# helper, which is deliberately unavailable during early boot.
+			abi_setup
+			_exec "pkg_static update -f" \
+			    "Reloading offline repository for final upgrade stage" mute
 
-		if upgrade_available; then
-			delete_annotation=1
-			_exec "pkg_static upgrade${dont_update}" \
-			    "Upgrading necessary packages"
-			delete_annotation=""
+			if upgrade_available; then
+				delete_annotation=1
+				_exec "pkg_static upgrade${dont_update}" \
+				    "Upgrading necessary packages"
+				delete_annotation=""
+			fi
+
+			# Re-run supported add-on package lifecycles while the isolated
+			# repository is still active.  This repopulates the Package Manager
+			# configuration under the target PHP/config framework.
+			reconcile_additional_packages || _exit 1
+
+			# Packages installed from the temporary repository retain its name in
+			# pkg's %R field.  The Package Manager deliberately displays add-ons
+			# only when %R matches ${product}; normalize it before rc.bootup calls
+			# register_all_installed_packages().  Package scripts cannot do that at
+			# this point because rc.packages exits while php-fpm is not running.
+			restore_additional_package_repositories
+
 		fi
-
-		# Re-run supported add-on package lifecycles while the isolated
-		# repository is still active.  This repopulates the Package Manager
-		# configuration under the target PHP/config framework.
-		reconcile_additional_packages || _exit 1
-
-		# Packages installed from the temporary repository retain its name in
-		# pkg's %R field.  The Package Manager deliberately displays add-ons
-		# only when %R matches ${product}; normalize it before rc.bootup calls
-		# register_all_installed_packages().  Package scripts cannot do that at
-		# this point because rc.packages exits while php-fpm is not running.
-		restore_additional_package_repositories
 
 		# Cleanup a possible crash report created during PHP upgrade
 		rm -f /tmp/PHP_errors.log
 
 		_pkg annotate -q -D ${kernel_pkg} next_stage
+		_pkg annotate -q -D ${kernel_pkg} same_abi_stage3
 
 		# cleanup caches
 		_exec "pkg_static autoremove" "Removing unnecessary packages" \
