@@ -1,0 +1,336 @@
+--- src/Auth.cpp.orig
++++ src/Auth.cpp
+@@ -320,13 +320,13 @@
+     //syslog(LOG_ERR, "%sdef_fg string is %s", thread_id.c_str(), t.c_str());
+     int i = t.toInteger();
+     //syslog(LOG_ERR, "%sdef_fg int is %d", thread_id.c_str(), i);
+-    if(i > 0 && i <= o.filter_groups) {
++    if(i > 0 && i <= o.policyGroupCount()) {
+         default_fg = i;
+         //syslog(LOG_ERR, "%sdeffg loaded as %d", thread_id.c_str(), default_fg);
+     }
+     t = cv["defaulttransparentfiltergroup"];
+     i = t.toInteger();
+-    if(i > 0 && i <= o.filter_groups) {
++    if(i > 0 && i <= o.policyGroupCount()) {
+         tran_default_fg = i;
+         //syslog(LOG_ERR, "%strandeffg loaded as %d", thread_id.c_str(), tran_default_fg);
+     }
+--- src/ConnectionHandler.cpp.orig
++++ src/ConnectionHandler.cpp
+@@ -888,7 +888,6 @@
+ #ifdef E2DEBUG
+             std::cerr << thread_id << " firsttime =" << firsttime << "ismitm =" << ismitm << " clientuser =" << clientuser << " group = " << filtergroup << std::endl;
+ #endif
+-            ldl = o.currentLists();
+             NaughtyFilter checkme(header, docheader, SBauth);
+             checkme.listen_port = peerconn.getPort();
+             DataBuffer docbody;
+@@ -950,6 +949,16 @@
+ 
+             }
+ //
++            // Pin the active generation AFTER a keep-alive read, not while
++            // idle. Never reuse a numeric user group across policy generations.
++            auto policy = o.currentLists();
++            if (ldl && ldl != policy) {
++                persistent_authed = false;
++                oldclientuser.clear();
++                this->oldclientuser.clear();
++            }
++            ldl = policy;
++            OptionContainer::GroupScope request_groups(ldl->numfg, ldl->reload_id);
+             // do this normalisation etc just the once at the start.
+             checkme.setURL(ismitm);
+ 
+@@ -3226,7 +3235,7 @@
+             return false;
+         //break;
+ 
+-        if ((!authed) || (filtergroup < 0) || (filtergroup >= o.numfg)) {
++        if ((!authed) || (filtergroup < 0) || (filtergroup >= ldl->numfg)) {
+ #ifdef E2DEBUG
+             if (!authed)
+                 std::cerr << thread_id << " -No identity found; using defaults" << std::endl;
+@@ -3584,6 +3593,7 @@
+         while (firsttime )    // do just the once
+         {
+             ldl = o.currentLists();
++            OptionContainer::GroupScope request_groups(ldl->numfg, ldl->reload_id);
+             //DataBuffer docbody;
+             //docbody.setTimeout(o.exchange_timeout);
+             FDTunnel fdt;
+@@ -3975,6 +3985,7 @@
+         {
+             ICAPHeader icaphead;
+             ldl = o.currentLists();
++            OptionContainer::GroupScope request_groups(ldl->numfg, ldl->reload_id);
+             icaphead.ISTag = ldl->ISTag();
+ 
+             NaughtyFilter checkme(icaphead.HTTPrequest, icaphead.HTTPresponse, SBauth);
+--- src/FatController.cpp.orig
++++ src/FatController.cpp
+@@ -36,6 +36,7 @@
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ #include <sys/select.h>
++#include <fcntl.h>
+ #include <cstring>
+ 
+ //#ifdef ENABLE_SEGV_BACKTRACE
+@@ -893,7 +894,7 @@
+                     break;
+                 case 17:
+                     filtergroup = atoi(logline.c_str());
+-                    if (filtergroup < -1 || filtergroup >= o.numfg) filtergroup = 0;
++                    if (filtergroup < -1 || filtergroup >= ldl->numfg) filtergroup = 0;
+                     break;
+                 case 18:
+                     code = atoi(logline.c_str());
+@@ -1819,7 +1820,17 @@
+             std::cerr << thread_id << "gentle reload activated" << std::endl;
+ #endif
+             syslog(LOG_INFO, "%sReconfiguring E2guardian: gentle reload starting", thread_id.c_str());
+-            if (o.createLists(++reload_cnt))
++            // Open before validation. A late completion after a GUI timeout
++            // must only reply on that request's original file descriptor.
++            const int reply = o.pid_filename == "/var/run/kontrol-id.pid" ?
++                open("/var/run/kontrol-id.pid.apply", O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC) : -1;
++            const bool applied = o.createLists(++reload_cnt);
++            if (reply >= 0) {
++                if (pwrite(reply, applied ? "1" : "0", 1, 0) != 1)
++                    syslog(LOG_WARNING, "Kontrol-ID cannot acknowledge policy reload");
++                close(reply);
++            }
++            if (applied)
+                 syslog(LOG_INFO, "%sReconfiguring E2guardian: gentle reload completed", thread_id.c_str());
+             else
+                 syslog(LOG_INFO, "%sReconfiguring E2guardian: gentle reload failed", thread_id.c_str());
+--- src/LOptionContainer.cpp.orig
++++ src/LOptionContainer.cpp
+@@ -800,7 +800,7 @@
+             return false;
+         }
+     }
+-    for (int i = 1; i <= o.filter_groups; i++) {
++    for (int i = 1; i <= o.policyGroupCount(); i++) {
+         file = prefix;
+         file += String(i);
+         file += ".conf";
+--- src/ListContainer.cpp.orig
++++ src/ListContainer.cpp
+@@ -71,7 +71,7 @@
+ 
+     String numeric_value(digits.c_str());
+     int number = numeric_value.toInteger();
+-    if (number < 1 || number > o.filter_groups)
++    if (number < 1 || number > o.policyGroupCount())
+         return 0;
+     return number;
+ }
+@@ -1904,7 +1904,7 @@
+         if (value.startsWith("filter"))
+             value = value.after("filter");
+         if (!is_special) {
+-            if ((value.toInteger() < 1) || (value.toInteger() > o.filter_groups)) {
++            if ((value.toInteger() < 1) || (value.toInteger() > o.policyGroupCount())) {
+                 if (!is_daemonised)
+                     std::cerr << thread_id << "Filter group out of range; entry " << line << " in " << sourcefile << std::endl;
+                 syslog(LOG_ERR, "Filter group out of range; entry %s in %s", line.toCharArray(), sourcefile.c_str());
+--- src/OptionContainer.cpp.orig
++++ src/OptionContainer.cpp
+@@ -25,6 +25,9 @@
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+ #include <ifaddrs.h>
++#include <fstream>
++#include <sstream>
++#include <climits>
+ 
+ // GLOBALS
+ 
+@@ -1506,14 +1509,71 @@
+ }
+ 
+ 
++namespace {
++thread_local int group_count = 0;
++thread_local int group_generation = 0;
++
++// Read only the scalar owned by the generated policy. Re-running read()
++// here would mutate live plugin, listener and authentication settings.
++bool read_policy_count(const std::string &file, int &value) {
++    std::ifstream input(file.c_str());
++    std::string line;
++    bool found = false;
++    while (std::getline(input, line)) {
++        line = line.substr(0, line.find('#'));
++        const auto eq = line.find('=');
++        if (eq == std::string::npos) continue;
++        std::istringstream name(line.substr(0, eq));
++        std::string key, extra;
++        if (!(name >> key) || key != "filtergroups" || name >> extra) continue;
++        std::istringstream number(line.substr(eq + 1));
++        if (found || !(number >> value) || value < 1 || value == INT_MAX ||
++            (number >> extra)) return false;
++        found = true;
++    }
++    return found && input.eof() && !input.bad();
++}
++}
++
++OptionContainer::GroupScope::GroupScope(int count, int generation)
++    : old_count(group_count), old_id(group_generation) {
++    group_count = count;
++    group_generation = generation;
++}
++OptionContainer::GroupScope::~GroupScope() {
++    group_count = old_count;
++    group_generation = old_id;
++}
++int OptionContainer::policyGroupCount() const {
++    return group_count ? group_count : filter_groups;
++}
++int OptionContainer::policyGeneration() const { return group_generation; }
++
+ bool OptionContainer::createLists(int load_id) {
++    int requested = filter_groups;
++    if (load_id && (!read_policy_count(conffilename, requested) ||
++        default_fg >= requested || default_trans_fg >= requested ||
++        default_icap_fg >= requested)) {
++        syslog(LOG_ERR, "Kontrol-ID: invalid filtergroups or default group; retaining active policy");
++        return false;
++    }
++    GroupScope building(requested, load_id);
++    const bool prior_error = config_error;
++    if (load_id) config_error = false;
+     std::shared_ptr<LOptionContainer> temp(new LOptionContainer(load_id));
+-    if (temp->loaded_ok) {
++    int verified = 0;
++    if (!temp->loaded_ok || temp->numfg != requested ||
++        (load_id && (!read_policy_count(conffilename, verified) || verified != requested))) {
++        config_error = prior_error;
++        syslog(LOG_ERR, "Kontrol-ID: rejected policy %d (%d groups); retaining active policy", load_id, requested);
++        return false;
++    }
++    {
+         std::lock_guard<std::mutex> lock(current_loc_mutex);
+-        current_LOC = temp;
+-        return true;
+-    }
+-    return false;
++        current_LOC.swap(temp);
++    }
++    syslog(LOG_INFO, "Kontrol-ID: activated policy %d with %d groups", load_id, requested);
++    return true;
+ }
+ 
+ 
+--- src/OptionContainer.hpp.orig
++++ src/OptionContainer.hpp
+@@ -53,6 +53,16 @@
+ 
+     // all our many, many options
+     int filter_groups = 0;
++    class GroupScope {
++        int old_count, old_id;
++    public:
++        GroupScope(int count, int generation);
++        ~GroupScope();
++        GroupScope(const GroupScope &) = delete;
++        GroupScope &operator=(const GroupScope &) = delete;
++    };
++    int policyGroupCount() const;
++    int policyGeneration() const;
+     int log_exception_hits = 0;
+     bool config_error = false;
+     bool dockermode = false;
+--- src/StoryBoard.cpp.orig
++++ src/StoryBoard.cpp
+@@ -50,9 +50,7 @@
+         return 0;
+ 
+     std::shared_ptr<LOptionContainer> lists = o.currentLists();
+-    int max_groups = o.numfg;
+-    if (lists != nullptr)
+-        max_groups = std::max(max_groups, lists->numfg);
++    const int max_groups = o.policyGroupCount();
+ 
+     String trimmed(label);
+     trimmed.removeWhiteSpace();
+@@ -935,7 +933,7 @@
+                         if (!(isListCheck || isHeaderCheck || isMultiListCheck) || cm.result.size() == 0)
+                             break;
+                         int g = resolve_filter_group_from_label(cm.result);
+-                        if (g > 0 && g <= o.numfg) {
++                        if (g > 0 && g <= o.policyGroupCount()) {
+                             cm.filtergroup = g - 1;
+                             if (cm.authrec != nullptr)
+                                 cm.authrec->group_source = i->list_name;
+--- src/SysV.cpp.orig
++++ src/SysV.cpp
+@@ -18,6 +18,7 @@
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <cerrno>
++#include <pwd.h>
+ 
+ // GLOBALS
+ 
+@@ -197,6 +198,34 @@
+ {
+     pid_t p = getpid(pidfile);
+     if (p > 1) {
++        if (pidfile == "/var/run/kontrol-id.pid" && geteuid() == 0) {
++            // A new inode for each request, in the root-owned run directory.
++            // Concurrent GUI applies must never consume each other's replies.
++            const char *reply = "/var/run/kontrol-id.pid.apply";
++            struct passwd *engine = getpwnam("proxy");
++            if (!engine) return 1;
++            const int fd = open(reply, O_RDWR | O_CREAT | O_NONBLOCK |
++                O_NOFOLLOW | O_EXLOCK | O_CLOEXEC, 0600);
++            if (fd < 0) return 1;
++            struct stat st;
++            int status = 1;
++            if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
++                !ftruncate(fd, 0) && !fchown(fd, engine->pw_uid, engine->pw_gid) &&
++                !::kill(p, SIGUSR1)) {
++                char result = 0;
++                for (int i = 0; i < 500; ++i) {
++                    if (pread(fd, &result, 1, 0) == 1) {
++                        status = result == '1' ? 0 : 1;
++                        break;
++                    }
++                    usleep(50000);
++                }
++            }
++            unlink(reply);
++            close(fd);
++            if (status) std::cerr << "Kontrol-ID policy activation failed or timed out" << std::endl;
++            return status;
++        }
+         int rc = ::kill(p, SIGUSR1);
+         if (rc == -1) {
+             std::cerr << "Error trying to sig1 pid:" << p << std::endl;
+--- src/authplugins/ip.cpp.orig
++++ src/authplugins/ip.cpp
+@@ -784,7 +784,7 @@
+ 
+     String numeric = (digits.length() > 0) ? digits : normalised;
+     int group = numeric.toInteger();
+-    if ((group < 1) || (group > o.filter_groups)) {
++    if ((group < 1) || (group > o.policyGroupCount())) {
+         if (!is_daemonised)
+             std::cerr << thread_id << "Filter group out of range; entry " << line << " in " << filename << std::endl;
+         syslog(LOG_ERR, "Filter group out of range; entry %s in %s", line.toCharArray(), filename);
+--- src/authplugins/port.cpp.orig
++++ src/authplugins/port.cpp
+@@ -228,7 +228,7 @@
+         std::cerr << thread_id << "key: " << key << std::endl;
+         std::cerr << thread_id << "value: " << value.toInteger() << std::endl;
+ #endif
+-        if ((value.toInteger() < 1) || (value.toInteger() > o.filter_groups)) {
++        if ((value.toInteger() < 1) || (value.toInteger() > o.policyGroupCount())) {
+             if (!is_daemonised)
+                 std::cerr << thread_id << "Filter group out of range; entry " << line << " in " << filename << std::endl;
+             syslog(LOG_ERR, "Filter group out of range; entry %s in %s", line.toCharArray(), filename);
