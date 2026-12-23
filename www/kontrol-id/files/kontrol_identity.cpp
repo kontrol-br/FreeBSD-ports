@@ -2,7 +2,7 @@
 //
 // Resolves a client IP through a persistent pool of package-owned identity
 // helpers, then maps the returned username or source IP to an E2Guardian
-// filter group.  Maps are refreshed at most once per second so policy changes
+// filter group.  Maps refresh on policy changes or once per second so changes
 // do not require an engine restart.
 
 #ifdef HAVE_CONFIG_H
@@ -74,6 +74,8 @@ struct range_entry {
 };
 
 struct map_snapshot {
+    int generation = -1;
+    long long refreshed = 0;
     struct device {
         std::string local_ip;
         std::string name;
@@ -143,7 +145,7 @@ int parse_group(std::string value)
     if (digits.empty())
         return -1;
     const int group = std::atoi(digits.c_str());
-    return (group >= 1 && group <= o.filter_groups) ? group - 1 : -1;
+    return (group >= 1 && group <= o.policyGroupCount()) ? group - 1 : -1;
 }
 
 bool parse_ip_entry(const std::string &key, int group, map_snapshot &snapshot)
@@ -331,8 +333,7 @@ class kontrol_identity_instance : public AuthPlugin
 {
 public:
     explicit kontrol_identity_instance(ConfigVar &definition)
-        : AuthPlugin(definition), next_helper(0), timeout_ms(5000),
-          last_map_refresh(0)
+        : AuthPlugin(definition), next_helper(0), timeout_ms(5000)
     {
         is_connection_based = true;
         needs_proxy_query = false;
@@ -356,7 +357,7 @@ private:
         std::string &response);
     bool write_all(int fd, const std::string &value);
     bool read_line(int fd, std::string &value);
-    void refresh_maps(bool force);
+    std::shared_ptr<const map_snapshot> refresh_maps(bool force);
 
     std::vector<std::unique_ptr<helper_process> > helpers;
     std::atomic<unsigned int> next_helper;
@@ -373,7 +374,6 @@ private:
     std::string unknown_action;
     std::string portal_url;
     int timeout_ms;
-    std::atomic<long long> last_map_refresh;
     std::mutex map_refresh_lock;
     std::shared_ptr<const map_snapshot> maps;
 };
@@ -517,16 +517,21 @@ bool kontrol_identity_instance::exchange(helper_process &helper,
     return true;
 }
 
-void kontrol_identity_instance::refresh_maps(bool force)
+std::shared_ptr<const map_snapshot> kontrol_identity_instance::refresh_maps(bool force)
 {
     const long long now = static_cast<long long>(time(NULL));
-    if (!force && last_map_refresh.load() == now)
-        return;
+    const int generation = o.policyGeneration();
+    auto cached = std::atomic_load(&maps);
+    if (!force && cached && cached->generation == generation && cached->refreshed == now)
+        return cached;
     std::lock_guard<std::mutex> guard(map_refresh_lock);
-    if (!force && last_map_refresh.load() == now)
-        return;
+    cached = std::atomic_load(&maps);
+    if (!force && cached && cached->generation == generation && cached->refreshed == now)
+        return cached;
 
     std::shared_ptr<map_snapshot> next(new map_snapshot());
+    next->generation = generation;
+    next->refreshed = now;
     next->network_enabled = !network_sources_path.empty();
     if (next->network_enabled) {
         std::ifstream network_input(network_sources_path.c_str());
@@ -563,8 +568,9 @@ void kontrol_identity_instance::refresh_maps(bool force)
     read_user_policy(
         "/usr/local/etc/e2guardian/lists/authplugins/banneduserlist",
         next->banned_users, unknown_label);
-    std::atomic_store(&maps, std::shared_ptr<const map_snapshot>(next));
-    last_map_refresh.store(now);
+    if (!cached || cached->generation <= generation)
+        std::atomic_store(&maps, std::shared_ptr<const map_snapshot>(next));
+    return next;
 }
 
 int kontrol_identity_instance::init(void *args)
@@ -656,8 +662,7 @@ int kontrol_identity_instance::identify(Socket &peercon, Socket &proxycon,
     if (!kontrol_identity_scope::parse_address(current_client_ip, parsed))
         return E2AUTH_NOMATCH;
 
-    refresh_maps(false);
-    const std::shared_ptr<const map_snapshot> snapshot = std::atomic_load(&maps);
+    const auto snapshot = refresh_maps(false);
     if (!mobile && snapshot && !snapshot->devices.empty()) {
         const std::string peer = peercon.getPeerIP();
         const auto device = snapshot->devices.find(peer);
@@ -768,8 +773,7 @@ int kontrol_identity_instance::determineGroup(std::string &user,
     int &filter_group, StoryBoard &story, NaughtyFilter &check)
 {
     (void)story;
-    refresh_maps(false);
-    const std::shared_ptr<const map_snapshot> snapshot = std::atomic_load(&maps);
+    const auto snapshot = refresh_maps(false);
     if (!snapshot)
         return E2AUTH_NOMATCH;
 
@@ -820,7 +824,7 @@ int kontrol_identity_instance::determineGroup(std::string &user,
         // doAuth. Returning NOGROUP here would skip bans and Deny access.
         group = configured_default > 0 ? configured_default - 1 : filter_group;
         source = "default";
-        if (group < 0 || group >= o.filter_groups)
+        if (group < 0 || group >= o.policyGroupCount())
             return -1;
     }
 
