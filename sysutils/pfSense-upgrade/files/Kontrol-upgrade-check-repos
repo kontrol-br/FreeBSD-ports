@@ -118,7 +118,9 @@ ABI: "${abi}";
 OSVERSION: ${osversion};
 PKGCONF
 
-	if ! pkg_clean_env -C "${dir}/pkg.conf" update -f; then
+	# Keep stdout restricted to the version or version|template contract.
+	if ! pkg_clean_env -C "${dir}/pkg.conf" update -f >"${dir}/update.log" 2>&1; then
+		cat "${dir}/update.log" >&2
 		had_failure=yes
 		continue
 	fi
@@ -127,7 +129,8 @@ PKGCONF
 	for package in "${PRODUCT}" "${PRODUCT}-base" "${PRODUCT}-kernel-${PRODUCT}"; do
 		local_version=$(installed_version "${package}") || { valid=no; break; }
 		remote_version=$(pkg_clean_env -C "${dir}/pkg.conf" rquery -U %v "${package}") || { valid=no; break; }
-		[ -n "${remote_version}" ] || { valid=no; break; }
+		# Never advertise a stale marker backed by a different release.
+		[ "${remote_version%%_*}" = "${version}" ] || { valid=no; break; }
 		[ "$(pkg_clean_env -C /dev/null version -t "${remote_version}" "${local_version}")" = ">" ] || { valid=no; break; }
 	done
 	[ "${valid}" = yes ] || { had_failure=yes; continue; }

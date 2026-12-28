@@ -30,4 +30,37 @@ invalidate_version_cache
 grep -q '%%PRODUCT_NAME%%_version"' "${INSTALLER}"
 grep -q '%%PRODUCT_NAME%%_version.rc"' "${INSTALLER}"
 
-echo "version cache invalidation tests: PASS"
+# The WebGUI uses -c, while rc.update_pkg_metadata uses -C. Exercise
+# the real parser in isolation without running the upgrade initialization.
+UPGRADE=$(dirname "$SCRIPT")/Kontrol-upgrade
+sed -n '/^while getopts /,/^done$/p' "$UPGRADE" > "$tmp/parser"
+test -s "$tmp/parser"
+parse() (
+	action=""
+	OPTIND=1
+	usage() { :; }
+	. "$tmp/parser"
+	test "$action" = check
+)
+parse -c
+parse -C
+if parse -uC || parse -Ci example; then exit 1; fi
+
+# A mirror may lag behind the installed revision. The status check must
+# leave the newer profile package alone, including the upgrade marker.
+sed -n '/^pkg_upgrade_repo()/,/^}/p' "$UPGRADE" > "$tmp/repo-check"
+. "$tmp/repo-check"
+(
+	action=check
+	product=Kontrol
+	reinstall_pkg=""
+	NEW_MAJOR=""
+	compare_pkg_version() {
+		case "$1" in pkg) echo "=" ;; Kontrol-repo) echo ">" ;; *) exit 1 ;; esac
+	}
+	cp() { exit 1; }
+	_exec() { exit 1; }
+	pkg_upgrade_repo
+)
+
+echo "version cache and check mode tests: PASS"

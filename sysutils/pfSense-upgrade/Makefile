@@ -2,7 +2,7 @@
 
 PORTNAME=	Kontrol-upgrade
 PORTVERSION=	2.9.0
-PORTREVISION=	13
+PORTREVISION=	16
 CATEGORIES=	sysutils
 MASTER_SITES=	# empty
 DISTFILES=	# empty
@@ -17,6 +17,7 @@ NO_MTREE=	yes
 NO_BUILD=	yes
 
 PLIST_FILES=	libexec/Kontrol-upgrade \
+		libexec/Kontrol-repo-profile.sh \
 		libexec/Kontrol-upgrade-check-repos \
 		sbin/Kontrol-repo-setup \
 		sbin/Kontrol-upgrade
@@ -29,6 +30,8 @@ do-install:
 	${MKDIR} ${STAGEDIR}${PREFIX}/sbin
 	${MKDIR} ${STAGEDIR}${PREFIX}/libexec
 	${MKDIR} ${STAGEDIR}${PREFIX}/share/Kontrol
+	${INSTALL_DATA} ${WRKSRC}/Kontrol-repo-profile.sh \
+		${STAGEDIR}${PREFIX}/libexec
 	${INSTALL_SCRIPT} ${WRKSRC}/Kontrol-upgrade-check-repos \
 		${STAGEDIR}${PREFIX}/libexec
 	${INSTALL_SCRIPT} ${WRKSRC}/Kontrol-repo-setup \

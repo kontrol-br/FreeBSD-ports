@@ -24,6 +24,7 @@ case "$1:$2" in
 		case "$3" in Kontrol|Kontrol-base|Kontrol-kernel-Kontrol) echo 2.9.0;; *) exit 1;; esac
 		;;
 	update:-f)
+		echo "Fetching repository catalogue"
 		cp "$conf" "${SNAP_DIR}/pkg.conf"
 		repodir=$(sed -n 's@REPOS_DIR: \[ "\([^"]*\)" \];@\1@p' "$conf")
 		template=$(basename "$(find "$repodir" -name '*.conf' | head -1)" .conf)
@@ -34,7 +35,7 @@ case "$1:$2" in
 		repodir=$(sed -n 's@REPOS_DIR: \[ "\([^"]*\)" \];@\1@p' "$conf")
 		template=$(basename "$(find "$repodir" -name '*.conf' | head -1)" .conf)
 		eval "version=\${VERSION_${template}:-}"
-		[ -n "$version" ] && echo "$version"
+		[ -n "$version" ] && echo "${TEST_REMOTE_VERSION:-$version}"
 		;;
 	*) exit 1 ;;
 esac
@@ -128,3 +129,7 @@ ln -sfn "${ROOT}/require/templates/upgrade291.conf" "${ROOT}/require/active/Kont
 [ -z "$("${ROOT}/require.sh")" ]
 
 echo 'check-repos tests: PASS'
+
+export TEST_REMOTE_VERSION=2.9.1
+run_case mismatched_release 1 '' 1600014 upgrade292,2.9.2,yes,yes,yes,fingerprints
+unset TEST_REMOTE_VERSION

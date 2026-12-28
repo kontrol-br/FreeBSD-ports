@@ -2,7 +2,7 @@
 
 PORTNAME=	Kontrol-repo
 DISTVERSION=	2.9.0
-PORTREVISION=	8
+PORTREVISION=	11
 CATEGORIES=	sysutils
 MASTER_SITES=	# empty
 DISTFILES=	# empty
@@ -13,7 +13,7 @@ COMMENT=	Setup Kontrol pkg(8) repositories
 
 LICENSE=	APACHE20
 
-RUN_DEPENDS=	Kontrol-upgrade>=2.9.0_13:sysutils/pfSense-upgrade
+RUN_DEPENDS=	Kontrol-upgrade>=2.9.0_16:sysutils/pfSense-upgrade
 
 NO_MTREE=	yes
 
@@ -30,7 +30,7 @@ PFSENSE_PKG_SET_VERSION?=	${DISTVERSION}
 .include <bsd.port.pre.mk>
 
 MIRROR_TYPE?=	srv
-PFSENSE_REPOS?=	Kontrol-repo Kontrol-repo-previous Kontrol-repo-backport
+PFSENSE_REPOS?=	Kontrol-repo Kontrol-repo-backport
 
 # A future release channel is deliberately opt-in.  Publishing the maintenance
 # package must not expose an unfinished target to installed 2.9.0 systems.
@@ -55,15 +55,17 @@ PFSENSE_PKG_SET_VERSION=	${PKG_REPO_VERSION_UPGRADE}
 .endif
 
 PFSENSE_REPOS_${ARCH}?=	${PFSENSE_REPOS}
+# Older release overlays can still request the retired 2.8.1 channel.
+SHIPPED_REPOS=	${PFSENSE_REPOS_${ARCH}:NKontrol-repo-previous}
 PFSENSE_DEFAULT_REPO?=	Kontrol-repo
 PFSENSE_DEFAULT_REPO_${ARCH}?=	${PFSENSE_DEFAULT_REPO}
 SIGNATURE_TYPE?=	fingerprints
 DEFAULT_REPO=	${DATADIR}/pkg/repos/${PFSENSE_DEFAULT_REPO_${ARCH}}.conf
-TMP_PLIST_FILES=${PFSENSE_REPOS_${ARCH}:C/$/.conf/} \
-		${PFSENSE_REPOS_${ARCH}:C/$/.descr/} \
-		${PFSENSE_REPOS_${ARCH}:C/$/.abi/} \
-		${PFSENSE_REPOS_${ARCH}:C/$/.altabi/} \
-		${PFSENSE_REPOS_${ARCH}:C/$/.osversion/}
+TMP_PLIST_FILES=${SHIPPED_REPOS:C/$/.conf/} \
+		${SHIPPED_REPOS:C/$/.descr/} \
+		${SHIPPED_REPOS:C/$/.abi/} \
+		${SHIPPED_REPOS:C/$/.altabi/} \
+		${SHIPPED_REPOS:C/$/.osversion/}
 PLIST_FILES=	${TMP_PLIST_FILES:C/^/%%DATADIR%%\/pkg\/repos\//} \
 		${UPGRADE_TARGET_FILE} \
 		${DEFAULT_REPO}.default \
@@ -99,7 +101,6 @@ DEFAULT_ALTABI=	${OPSYS:tl}:${OSREL:C/\..*//}:${ALTABI_ARCH}
 # .osversion file; using the build jail's OSVERSION would make rollback
 # repositories advertise the current FreeBSD major.
 Kontrol-repo_OSVERSION=		1600014
-Kontrol-repo-previous_OSVERSION=	1500000
 Kontrol-repo-backport_OSVERSION=	1400000
 
 .if defined(PKG_REPO_BRANCH_BACKPORT_${ARCH}) && !empty(PKG_REPO_BRANCH_BACKPORT_${ARCH})
@@ -108,7 +109,6 @@ PKG_REPO_BRANCH_BACKPORT=${PKG_REPO_BRANCH_BACKPORT_${ARCH}}
 .if defined(PKG_REPO_BRANCH_RELEASE_${ARCH}) && !empty(PKG_REPO_BRANCH_RELEASE_${ARCH})
 PKG_REPO_BRANCH_RELEASE=${PKG_REPO_BRANCH_RELEASE_${ARCH}}
 .endif
-PKG_REPO_BRANCH_PREVIOUS?=	v2_8_1
 PKG_REPO_BRANCH_BACKPORT?=	v2_7_2
 .if defined(PKG_REPO_SERVER_RELEASE_${ARCH}) && !empty(PKG_REPO_SERVER_RELEASE_${ARCH})
 PKG_REPO_SERVER_RELEASE=${PKG_REPO_SERVER_RELEASE_${ARCH}}
@@ -132,14 +132,13 @@ do-build:
 			exit 1 ;; \
 		esac
 .endif
-.for f in ${PFSENSE_REPOS_${ARCH}}
+.for f in ${SHIPPED_REPOS}
 	@${REINPLACE_CMD} -i '' \
 		-e "s,%%ARCH%%,${ARCH},g" \
 		-e "s,%%ARCH_OLD%%,${ARCH_OLD},g" \
 		-e "s/%%MIRROR_TYPE%%/${MIRROR_TYPE}/" \
 		-e "s,%%PKG_REPO_BRANCH_BACKPORT%%,${PKG_REPO_BRANCH_BACKPORT},g" \
 		-e "s,%%PKG_REPO_BRANCH_RELEASE%%,${PKG_REPO_BRANCH_RELEASE},g" \
-		-e "s,%%PKG_REPO_BRANCH_PREVIOUS%%,${PKG_REPO_BRANCH_PREVIOUS},g" \
 		-e "s,%%PKG_REPO_BRANCH_UPGRADE%%,${PKG_REPO_BRANCH_UPGRADE},g" \
 		-e "s,%%PKG_REPO_SERVER_RELEASE%%,${PKG_REPO_SERVER_RELEASE},g" \
 		-e "s,%%POUDRIERE_PORTS_NAME%%,${POUDRIERE_PORTS_NAME},g" \
@@ -173,7 +172,7 @@ do-build:
 do-install:
 	${MKDIR} ${STAGEDIR}${DATADIR}/pkg/repos
 	${TOUCH} ${STAGEDIR}${DEFAULT_REPO}.default
-.for f in ${PFSENSE_REPOS_${ARCH}}
+.for f in ${SHIPPED_REPOS}
 	${INSTALL_DATA} ${WRKSRC}/${f}.conf ${STAGEDIR}${DATADIR}/pkg/repos
 	${INSTALL_DATA} ${WRKSRC}/${f}.descr ${STAGEDIR}${DATADIR}/pkg/repos
 	if [ -f ${WRKSRC}/${f}.abi ]; then \

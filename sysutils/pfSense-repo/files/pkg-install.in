@@ -26,6 +26,38 @@ if [ ! -f "%%DEFAULT_REPO%%" ]; then
 	exit 1
 fi
 
+# A local pkg add -f can leave unregistered files from the old package.
+# The GUI lists every *.conf. Retire only the stock 2.8.1 rollback profile
+# matching the same server and architecture as the shipped backport.
+retire_previous_profile() {
+	local previous="$1-previous" backport="$1-backport" suffix
+	for suffix in conf descr abi altabi osversion; do
+		[ -f "$previous.$suffix" ] && [ ! -L "$previous.$suffix" ] || return 0
+	done
+	printf '%s\n' 'Previous 2.8.1 (rollback repository)' | cmp -s - "$previous.descr" || return 0
+	printf '%s\n' 1500000 | cmp -s - "$previous.osversion" || return 0
+	grep -q '_v2_7_2_' "$backport.conf" || return 0
+	sed 's/_v2_7_2/_v2_8_1/g' "$backport.conf" | cmp -s - "$previous.conf" || return 0
+	for suffix in abi altabi; do
+		sed 's/:14:/:15:/' "$backport.$suffix" | cmp -s - "$previous.$suffix" || return 0
+	done
+	rm -f "$previous.conf" "$previous.descr" "$previous.abi" \
+	    "$previous.altabi" "$previous.osversion"
+}
+retire_previous_profile "$(dirname "%%DEFAULT_REPO%%")/%%PRODUCT_NAME%%-repo" || exit 1
+
+# A valid GUI selection must survive a maintenance reinstall. A retired
+# target (e.g. after a release upgrade) still falls back to the new default.
+selected=""
+if [ -r /usr/local/libexec/Kontrol-repo-profile.sh ] && [ -x /usr/local/sbin/read_xml_tag.sh ]; then
+	. /usr/local/libexec/Kontrol-repo-profile.sh
+	choice=$(/usr/local/sbin/read_xml_tag.sh string system/pkg_repo_conf_path)
+	if selected=$(kontrol_repo_profile "$(dirname "%%DEFAULT_REPO%%")" "%%PRODUCT_NAME%%" "$choice"); then
+		mkdir -p "$REPO_PATH" || exit 1
+		ln -sfn "$selected" "$REPO_CONF" || exit 1
+	fi
+fi
+
 if [ ! -L "${REPO_CONF}" ] || [ ! -f "${REPO_CONF}" ]; then
 	if [ -f "${REPO_CONF}" ]; then
 		rm -f ${REPO_CONF}
@@ -54,12 +86,16 @@ trap - EXIT HUP INT TERM
 # upgrade template which the new release package no longer ships.  Keep the
 # valid active symlink and XML state consistent.  Use the platform config API
 # and a description so this also avoids write_config() warnings.
-if [ -x /usr/local/bin/php ]; then
-	/usr/local/bin/php -r '
+# A valid GUI label (e.g. Default) is not a file path. Leave it intact.
+if [ -z "$selected" ] && [ -x /usr/local/bin/php ]; then
+	KONTROL_ACTIVE_PROFILE="$REAL_CONF" /usr/local/bin/php -r '
 		require_once("config.inc");
 		$path = config_get_path("system/pkg_repo_conf_path");
 		if (!empty($path) && !is_file($path)) {
-			config_set_path("system/pkg_repo_conf_path", "%%DEFAULT_REPO%%");
+			$active = getenv("KONTROL_ACTIVE_PROFILE");
+			$dir = dirname("%%DEFAULT_REPO%%");
+			$valid = in_array($active, glob($dir . "/%%PRODUCT_NAME%%-repo*.conf"), true);
+			config_set_path("system/pkg_repo_conf_path", $valid ? $active : "%%DEFAULT_REPO%%");
 			write_config("Normalize package repository after Kontrol-repo update.");
 		}
 	' >/dev/null 2>&1 || true

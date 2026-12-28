@@ -21,7 +21,7 @@
 usage() {
 	me=$(basename $0)
 	cat << EOD >&2
-Usage: ${me} [-46bdfhnRUy] [-l logfile] [-p socket] [-c|-u|[-i|-d] pkg_name]
+Usage: ${me} [-46bdfhnRUy] [-l logfile] [-p socket] [-c|-C|-u|[-i|-d] pkg_name]
 	-4          - Force IPv4
 	-6          - Force IPv6
 	-b          - Platform is booting
@@ -36,7 +36,7 @@ Usage: ${me} [-46bdfhnRUy] [-l logfile] [-p socket] [-c|-u|[-i|-d] pkg_name]
 	-y          - Assume yes as the answer to any possible interaction
 
 The following parameters are mutually exclusive:
-	-c          - Check if upgrade is necessary
+	-c, -C      - Check the active and supported upgrade repositories
 	-i pkg_name - Install package PKG_NAME
 	-r pkg_name - Remove package PKG_NAME
 	-u          - Update repository information
@@ -614,6 +614,11 @@ pkg_upgrade_repo() {
 			local _force=""
 			;;
 		">")
+			# A status check against a lagging mirror must not roll
+			# back the installed profiles. Preserve explicit rollbacks.
+			if [ "${action:-}" = "check" ]; then
+				return 0
+			fi
 			local _force=" -f"
 			;;
 		"=")
@@ -1396,6 +1401,7 @@ check_upgrade() {
 
 	pkg_upgrade_repo
 
+	local _newer_active=""
 	local _version_compare=""
 	for _package in ${_meta_pkg} ${_core_pkgs}; do
 		_version_compare=$(compare_pkg_version ${_package})
@@ -1404,9 +1410,10 @@ check_upgrade() {
 				continue
 				;;
 			'>')
-				[ -z "${_mute}" ] \
-				    && _echo "Your system is on a newer version"
-				return 0
+				# Media revisions can exceed the active maintenance
+				# catalog while a newer direct release is available.
+				_newer_active=yes
+				break
 				;;
 		esac
 
@@ -1438,6 +1445,10 @@ check_upgrade() {
 			;;
 	esac
 
+	if [ -n "${_newer_active}" ]; then
+		[ -z "${_mute}" ] && _echo "Your system is on a newer version"
+		return 0
+	fi
 	[ -z "${_mute}" ] \
 	    && _echo "Your system is up to date"
 	return 0
@@ -1661,6 +1672,8 @@ do_reboot() {
 }
 
 validate_repo_conf() {
+	local shipped
+	. /usr/local/libexec/Kontrol-repo-profile.sh
 	# Make sure to use default repo conf when it doesn't exist
 	pkg_repo_conf="/usr/local/etc/pkg/repos/${product}.conf"
 
@@ -1675,7 +1688,9 @@ validate_repo_conf() {
 
 	pkg_repo_conf_path=$(read_xml_tag.sh string system/pkg_repo_conf_path)
 
-	if [ -z "${pkg_repo_conf_path}" -o ! -f "${pkg_repo_conf_path}" ]; then
+	if shipped=$(kontrol_repo_profile "$default_path" "$product" "$pkg_repo_conf_path"); then
+		pkg_repo_conf_path="$shipped"
+	elif [ -z "${pkg_repo_conf_path}" -o ! -f "${pkg_repo_conf_path}" ]; then
 		pkg_repo_conf_path=${default}
 	fi
 
@@ -1777,7 +1792,7 @@ unset action
 unset action_pkg
 unset force_ipv4
 unset force_ipv6
-while getopts 46b:cdfi:hp:l:nr:RuUy opt; do
+while getopts 46b:cCdfi:hp:l:nr:RuUy opt; do
 	case ${opt} in
 		4)
 			if [ -n "${force_ipv6}" ]; then
@@ -1797,7 +1812,11 @@ while getopts 46b:cdfi:hp:l:nr:RuUy opt; do
 			booting=1
 			boot_stage="${OPTARG}"
 			;;
-		c)
+		c|C)
+			if [ -n "${action}" ]; then
+				usage
+				exit 1
+			fi
 			action="check"
 			;;
 		d)
