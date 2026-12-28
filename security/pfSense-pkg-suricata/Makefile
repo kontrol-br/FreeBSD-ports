@@ -2,7 +2,7 @@
 
 PORTNAME=	pfSense-pkg-suricata
 PORTVERSION=	7.0.8
-PORTREVISION=	13
+PORTREVISION=	14
 CATEGORIES=	security
 MASTER_SITES=	# empty
 DISTFILES=	# empty
@@ -59,6 +59,8 @@ do-install:
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/suricata/suricata_uninstall.php \
 		${STAGEDIR}${PREFIX}/pkg/suricata
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/suricata/suricata_defs.inc \
+		${STAGEDIR}${PREFIX}/pkg/suricata
+	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/suricata/suricata_log.inc \
 		${STAGEDIR}${PREFIX}/pkg/suricata
 	${INSTALL_DATA} ${FILESDIR}${PREFIX}/pkg/suricata/suricata_geoipupdate.php \
 		${STAGEDIR}${PREFIX}/pkg/suricata

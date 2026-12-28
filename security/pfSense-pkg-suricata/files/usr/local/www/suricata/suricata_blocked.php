@@ -24,6 +24,7 @@
  */
 
 require_once("guiconfig.inc");
+require_once("/usr/local/pkg/suricata/suricata_log.inc");
 require_once("/usr/local/pkg/suricata/suricata.inc");
 
 global $g;
@@ -288,12 +289,14 @@ print($form);
 
 		/* Change IP from presentation to network form for use as array key */
 		if (!empty($blocked_ips_array)) {
-			foreach ($blocked_ips_array as &$ip) {
-				$ip = inet_pton($ip);
+			foreach ($blocked_ips_array as $index => $ip) {
+				$packed = is_string($ip) && !str_contains($ip, "\0") ? inet_pton($ip) : false;
+				if ($packed === false) {
+					unset($blocked_ips_array[$index]);
+					continue;
+				}
+				$blocked_ips_array[$index] = $packed;
 			}
-
-			// Unset $blocked_ips_array reference as we are done with it
-			unset($ip);
 
 			$tmpblocked = array_flip($blocked_ips_array);
 			$src_ip_list = array();
@@ -309,46 +312,11 @@ print($form);
 
 					$buf = "";
 					while (($buf = fgets($fd)) !== FALSE) {
-						$fields = array();
-						$tmp = array();
-
-						// Drop any invalid line read from the log
-						if (empty(trim($buf)))
-							continue;
-
-						/***************************************************************/
-						/* Parse block log entry to find the parts we want to display. */
-						/* We parse out all the fields even though we currently use    */
-						/* just a few of them.                                         */
-						/***************************************************************/
-
-						// Field 0 is the event timestamp
-						$fields['time'] = substr($buf, 0, strpos($buf, '  '));
-
-						// Create a DateTime object from the event timestamp that
-						// we can use to easily manipulate output formats.
-						try {
-							$event_tm = date_create_from_format("m/d/Y-H:i:s.u", $fields['time']);
-						} catch (Exception $e) {
-							logger(LOG_WARNING, localize_text("found invalid timestamp entry in current blocks.log, the line will be ignored and skipped."), LOG_PREFIX_PKG_SURICATA);
+						$fields = suricata_log_header($buf);
+						if ($fields === null) {
 							continue;
 						}
-
-						// Field 1 is the action
-						if (strpos($buf, '[') !== FALSE && strpos($buf, ']') !== FALSE)
-							$fields['action'] = substr($buf, strpos($buf, '[') + 1, strpos($buf, ']') - strpos($buf, '[') - 1);
-						else
-							$fields['action'] = null;
-
-						// The regular expression match below returns an array as follows:
-						// [2] => GID, [3] => SID, [4] => REV, [5] => MSG, [6] => CLASSIFICATION, [7] = PRIORITY
-						preg_match('/\[\*{2}\]\s\[((\d+):(\d+):(\d+))\]\s(.*)\[\*{2}\]\s\[Classification:\s(.*)\]\s\[Priority:\s(\d+)\]\s/', $buf, $tmp);
-						$fields['gid'] = trim($tmp[2]);
-						$fields['sid'] = trim($tmp[3]);
-						$fields['rev'] = trim($tmp[4]);
-						$fields['msg'] = trim($tmp[5]);
-						$fields['class'] = trim($tmp[6]);
-						$fields['priority'] = trim($tmp[7]);
+						$event_tm = $fields['time'];
 
 						// The regular expression match below looks for the PROTO, IP and PORT fields
 						// and returns an array as follows:
@@ -359,9 +327,6 @@ print($form);
 
 							// Get IP
 							$fields['ip'] = trim(substr($tmp[2], 0, strrpos($tmp[2], ':')));
-							if (is_ipaddrv6($fields['ip']))
-								$fields['ip'] = inet_ntop(inet_pton($fields['ip']));
-
 							// Get PORT
 							$fields['port'] = trim(substr($tmp[2], strrpos($tmp[2], ':') + 1));
 						}
@@ -371,22 +336,9 @@ print($form);
 						if (empty($fields['ip']))
 							continue;
 						$fields['ip'] = inet_pton($fields['ip']);
-						if (isset($tmpblocked[$fields['ip']])) {
-							if (!is_array($src_ip_list[$fields['ip']]))
-								$src_ip_list[$fields['ip']] = array();
-							if (!is_array($src_ip_list[$fields['ip']]['time']))
-								$src_ip_list[$fields['ip']]['time'] = array();
-							if (!is_array($src_ip_list[$fields['ip']]['msg']))
-								$src_ip_list[$fields['ip']]['msg'] = array();
-							if (!is_array($src_ip_list[$fields['ip']]['rule_id']))
-								$src_ip_list[$fields['ip']]['rule_id'] = array();
+						if ($fields['ip'] !== false && isset($tmpblocked[$fields['ip']])) {
 
-							/* Time */
-							@$alert_time = date_format($event_tm, "H:i:s");
-							/* Date */
-							@$alert_date = date_format($event_tm, "m/d/Y");
-
-							$src_ip_list[$fields['ip']]['time'][] = $alert_date . " " . $alert_time;
+							$src_ip_list[$fields['ip']]['time'][] = date_format($event_tm, "m/d/Y H:i:s");
 							$src_ip_list[$fields['ip']]['msg'][] = "{$fields['msg']}";
 							$src_ip_list[$fields['ip']]['rule_id'][] = "{$fields['gid']}:{$fields['sid']}";
 						}
@@ -395,9 +347,14 @@ print($form);
 				}
 			}
 
-			foreach($blocked_ips_array as $blocked_ip) {
-				if (is_ipaddr($blocked_ip) && !isset($src_ip_list[$blocked_ip])) {
-					$src_ip_list[$blocked_ip] = array("N\A\n");
+			// These keys are packed addresses and may contain NUL bytes.
+			foreach ($blocked_ips_array as $blocked_ip) {
+				if (!isset($src_ip_list[$blocked_ip])) {
+					$src_ip_list[$blocked_ip] = array(
+						'time' => array('N/A'),
+						'msg' => array('N/A'),
+						'rule_id' => array('N/A')
+					);
 				}
 			}
 

@@ -26,6 +26,7 @@
 $nocsrf = true;
 
 require_once("guiconfig.inc");
+require_once("/usr/local/pkg/suricata/suricata_log.inc");
 require_once("/usr/local/www/widgets/include/widget-suricata.inc");
 
 global $g;
@@ -134,25 +135,11 @@ function suricata_widget_get_alerts() {
 				$buf = "";
 
 				while (($buf = fgets($fd)) !== FALSE) {
-					$fields = array();
-					$tmp = array();
-
-					// Drop any invalid line read from the log excerpt
-					if (empty(trim($buf)))
+					$fields = suricata_log_header($buf);
+					if ($fields === null) {
 						continue;
-
-					// Parse alert log entry to find the parts we want to display
-					$fields[0] = substr($buf, 0, strpos($buf, '  '));
-
-					// The regular expression match below returns an array as follows:
-					// [2] => GID, [3] => SID, [4] => REV, [5] => MSG, [6] => CLASSIFICATION, [7] = PRIORITY
-					preg_match('/\[\*{2}\]\s\[((\d+):(\d+):(\d+))\]\s(.*)\[\*{2}\]\s\[Classification:\s(.*)\]\s\[Priority:\s(\d+)\]\s/', $buf, $tmp);
-					$fields['gid'] = trim($tmp[2]);
-					$fields['sid'] = trim($tmp[3]);
-					$fields['rev'] = trim($tmp[4]);
-					$fields['msg'] = trim($tmp[5]);
-					$fields['class'] = trim($tmp[6]);
-					$fields['priority'] = trim($tmp[7]);
+					}
+					$event_tm = $fields['time'];
 
 					// The regular expression match below looks for the PROTO, SRC and DST fields
 					// and returns an array as follows:
@@ -182,17 +169,9 @@ function suricata_widget_get_alerts() {
 						$fields['dport'] = "";
 					}
 
-					// Create a DateTime object from the event timestamp that
-					// we can use to easily manipulate output formats.
-					try {
-						$event_tm = date_create_from_format("m/d/Y-H:i:s.u", $fields[0]);
-						$suricata_alerts[$counter]['timestamp'] = strval(date_timestamp_get($event_tm));
-						$suricata_alerts[$counter]['timeonly'] = date_format($event_tm, "H:i:s");
-						$suricata_alerts[$counter]['dateonly'] = date_format($event_tm, "M d");
-					} catch (Exception $e) {
-						logger(LOG_WARNING, localize_text("Dashboard Widget found invalid timestamp entry in current alerts.log, the line will be ignored and skipped."), LOG_PREFIX_PKG_SURICATA);
-						continue;
-					}
+					$suricata_alerts[$counter]['timestamp'] = strval(date_timestamp_get($event_tm));
+					$suricata_alerts[$counter]['timeonly'] = date_format($event_tm, "H:i:s");
+					$suricata_alerts[$counter]['dateonly'] = date_format($event_tm, "M d");
 
 					// Check the 'CATEGORY' field for the text "(null)" and
 					// substitute "No classtype defined".

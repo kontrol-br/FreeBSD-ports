@@ -24,6 +24,7 @@
  */
 
 require_once("guiconfig.inc");
+require_once("/usr/local/pkg/suricata/suricata_log.inc");
 require_once("/usr/local/pkg/suricata/suricata.inc");
 
 global $g;
@@ -42,7 +43,7 @@ function suricata_match_filter_field($flent, $fields, $exact_match = FALSE) {
 		// Only match whole field string when
 		// performing an exact match.
 		if ($exact_match) {
-			if ($flent[$key] == $field) {
+			if (($flent[$key] ?? '') == $field) {
 				return true;
 			}
 			else {
@@ -53,12 +54,12 @@ function suricata_match_filter_field($flent, $fields, $exact_match = FALSE) {
 		if ((strpos($field, '!') === 0)) {
 			$field = substr($field, 1);
 			$field_regex = suricata_escape_filter_regex($field);
-			if (@preg_match("/{$field_regex}/i", $flent[$key]))
+			if (@preg_match("/{$field_regex}/i", ($flent[$key] ?? '')))
 				return false;
 		}
 		else {
 			$field_regex = suricata_escape_filter_regex($field);
-			if (!@preg_match("/{$field_regex}/i", $flent[$key]))
+			if (!@preg_match("/{$field_regex}/i", ($flent[$key] ?? '')))
 				return false;
 		}
 	}
@@ -133,11 +134,11 @@ if (isset($_POST['geoip'])) {
 
 # Check for persisted filtering of alerts log entries and populate
 # the required $filterfieldsarray when persisting filtered entries.
-if ($_POST['persist_filter'] == "yes" && !empty($_POST['persist_filter_content'])) {
+if (($_POST['persist_filter'] ?? '') === "yes" && is_string($_POST['persist_filter_content'] ?? null) &&
+    is_array($filterfieldsarray = json_decode($_POST['persist_filter_content'], true))) {
 	$filterlogentries = TRUE;
 	$persist_filter_log_entries = "yes";
-	$filterlogentries_exact_match = $_POST['persist_filter_exact_match'];
-	$filterfieldsarray = json_decode($_POST['persist_filter_content'], TRUE);
+	$filterlogentries_exact_match = $_POST['persist_filter_exact_match'] ?? false;
 }
 else {
 	$filterlogentries = FALSE;
@@ -467,33 +468,25 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/eve.json")
 
 		$fd = fopen("{$g['tmp_path']}/files_suricata{$suricata_uuid}", "r");
 		$buf = "";
-		while (($buf = fgets($fd)) !== FALSE) {
-			$fields = array();
-			$tmp = array();
-
-			$fields = json_decode($buf, true);
-
-			/**************************************************************/
-			/* Parse eve.json log entry to find the parts we want to display */
-			/**************************************************************/
-
-			// Create a DateTime object from the event timestamp that
-			// we can use to easily manipulate output formats.
-			$event_tm = date_create_from_format("Y-m-d\TH:i:s.uP", $fields['timestamp']);
-
-			// PHP date_format issues a bogus warning even though $event_tm really is an object
-			// Suppress it with @
-			@$fields['timestamp'] = date_format($event_tm, "m/d/Y") . " " . date_format($event_tm, "H:i:s");
+		while ($fd !== false && ($buf = fgets($fd)) !== FALSE) {
+			$fields = suricata_log_fileinfo($buf);
+			if ($fields === null) {
+				continue;
+			}
+			$event_tm = $fields['timestamp'];
+			$fields['timestamp'] = date_format($event_tm, "m/d/Y H:i:s");
 			$fields['filename'] = $fields['fileinfo']['filename'];
+			$fields['time'] = $fields['timestamp'];
+			$fields['size'] = $fields['fileinfo']['size'];
 
 			if ($filterlogentries && !suricata_match_filter_field($fields, $filterfieldsarray, $filterlogentries_exact_match)) {
 				continue;
 			}
 
 			/* Time */
-			@$file_time = date_format($event_tm, "H:i:s");
+			$file_time = date_format($event_tm, "H:i:s");
 			/* Date */
-			@$file_date = date_format($event_tm, "m/d/Y");
+			$file_date = date_format($event_tm, "m/d/Y");
 
 			/* Size */
 			if ($fields['fileinfo']['size'] > 1048576) {
@@ -594,7 +587,9 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/eve.json")
 			$counter++;
 		}
 		unset($fields, $buf, $tmp);
-		fclose($fd);
+		if ($fd !== false) {
+			fclose($fd);
+		}
 		unlink_if_exists("{$g['tmp_path']}/files_suricata{$suricata_uuid}");
 	}
 }
