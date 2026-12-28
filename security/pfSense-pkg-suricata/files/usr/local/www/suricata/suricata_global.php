@@ -458,12 +458,11 @@ $form->add($section);
 $section = new Form_Section('Extra rules');
 $section->addClass('extra_rules');
 
-if (!$pconfig['extra_rules']) {
+if (empty($pconfig['extra_rules']['rule']) || !is_array($pconfig['extra_rules']['rule'])) {
 	$pconfig['extra_rules'] = array();
 	$pconfig['extra_rules']['rule']  = array(array('name' => '', 'url' => '', 'md5' => false));
 }
 
-$numrows = count($item) -1;
 $counter = 0;
 
 $numrows = count($pconfig['extra_rules']['rule']) -1;

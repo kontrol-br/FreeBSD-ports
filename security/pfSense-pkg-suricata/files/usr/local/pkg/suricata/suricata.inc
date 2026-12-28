@@ -1930,7 +1930,7 @@ function suricata_parse_sidconf_file($sidconf_file,$split_lines=TRUE) {
 	// we can read like a normal file.
 	$fd = fopen("php://temp", "r+");
 	if ($fd == FALSE) {
-		logger(LOG_ERR, localize_text("Failed to open SID MGMT list '5s' for processing.", $sidconf_file), LOG_PREFIX_PKG_SURICATA);
+		logger(LOG_ERR, localize_text("Failed to open SID MGMT list '%s' for processing.", $sidconf_file), LOG_PREFIX_PKG_SURICATA);
 		return $sid_mods;
 	}
 	fwrite($fd, base64_decode($list['content']));
@@ -3968,7 +3968,8 @@ EOD;
 	/* First, have target host write the commands    */ 
 	/* to a PHP file in the /tmp directory.          */
 	/*************************************************/
-	$execcmd = "file_put_contents('/tmp/suricata_sync_cmds.php', '{$suricata_sync_cmd}');";
+	$encoded_sync_cmd = base64_encode($suricata_sync_cmd);
+	$execcmd = "file_put_contents('/tmp/suricata_sync_cmds.php', base64_decode('{$encoded_sync_cmd}', true));";
 	
 	/*************************************************/
 	/* Now assemble a command to execute the         */
@@ -3986,7 +3987,8 @@ EOD;
 	$sid_files = glob(SURICATA_SID_MODS_PATH . '*');
 	foreach ($sid_files as $file) {
 		$content = base64_encode(file_get_contents($file));
-		$payload = "@file_put_contents('{$file}', base64_decode('{$content}'));";
+		$target = var_export($file, true);
+		$payload = "@file_put_contents({$target}, base64_decode('{$content}', true));";
 		$resp = $rpc_client->xmlrpc_exec_php($payload, $synctimeout);
 	}
 	/*************************************************/
@@ -3995,7 +3997,8 @@ EOD;
 	$iprep_files = glob(SURICATA_IPREP_PATH . '*');
 	foreach ($iprep_files as $file) {
 		$content = base64_encode(file_get_contents($file));
-		$payload = "@file_put_contents('{$file}', base64_decode('{$content}'));";
+		$target = var_export($file, true);
+		$payload = "@file_put_contents({$target}, base64_decode('{$content}', true));";
 		$resp = $rpc_client->xmlrpc_exec_php($payload, $synctimeout);
 	}
 

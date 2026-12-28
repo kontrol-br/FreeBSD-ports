@@ -10,6 +10,7 @@ pkg/suricata/suricata_migrate_config.php
 pkg/suricata/suricata_post_install.php
 pkg/suricata/suricata_uninstall.php
 pkg/suricata/suricata_defs.inc
+pkg/suricata/suricata_log.inc
 pkg/suricata/suricata_geoipupdate.php
 pkg/suricata/suricata_etiqrisk_update.php
 pkg/suricata/deprecated_rules

@@ -24,6 +24,7 @@
  */
 
 require_once("guiconfig.inc");
+require_once("/usr/local/pkg/suricata/suricata_log.inc");
 require_once("/usr/local/pkg/suricata/suricata.inc");
 
 global $g;
@@ -127,7 +128,7 @@ function suricata_match_filter_field($flent, $fields, $exact_match = FALSE) {
 		// Only match whole field string when
 		// performing an exact match.
 		if ($exact_match) {
-			if ($flent[$key] == $field) {
+			if (($flent[$key] ?? '') == $field) {
 				return true;
 			}
 			else {
@@ -138,12 +139,12 @@ function suricata_match_filter_field($flent, $fields, $exact_match = FALSE) {
 		if ((strpos($field, '!') === 0)) {
 			$field = substr($field, 1);
 			$field_regex = suricata_escape_filter_regex($field);
-			if (@preg_match("/{$field_regex}/i", $flent[$key]))
+			if (@preg_match("/{$field_regex}/i", ($flent[$key] ?? '')))
 				return false;
 		}
 		else {
 			$field_regex = suricata_escape_filter_regex($field);
-			if (!@preg_match("/{$field_regex}/i", $flent[$key]))
+			if (!@preg_match("/{$field_regex}/i", ($flent[$key] ?? '')))
 				return false;
 		}
 	}
@@ -171,12 +172,12 @@ $disablesid = suricata_load_sid_mods($a_instance['rule_sid_off']);
 
 // Load up the arrays of forced-alert, forced-drop or forced-reject
 // rules as applicable to the current IPS mode.
-if ($a_instance['blockoffenders'] == 'on' && ($a_instance['ips_mode'] == 'ips_mode_inline' || $a_instance['block_drops_only'] == 'on')) {
+if ($a_instance['blockoffenders'] == 'on' && (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline' || ($a_instance['block_drops_only'] ?? '') == 'on')) {
 	$alertsid = suricata_load_sid_mods($a_instance['rule_sid_force_alert']);
 	$dropsid = suricata_load_sid_mods($a_instance['rule_sid_force_drop']);
 
 	// REJECT forcing is only applicable to Inline IPS Mode
-	if ($a_instance['ips_mode'] == 'ips_mode_inline' ) {
+	if (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline' ) {
 		$rejectsid = suricata_load_sid_mods($a_instance['rule_sid_force_reject']);
 	}
 	else {
@@ -236,21 +237,23 @@ if (isset($_POST['geoip'])) {
 # --- AJAX RULE LOOKUP Start ---
 if (isset($_POST['rulelookup2'])) {
 	list($gid, $sid) = explode(':', $_POST['rulelookup']);
+	$res = null;
 	foreach (glob("{$suricatadir}suricata_{$suricata_uuid}_{$if_real}/rules/*") as $rule) {
 		$fd = fopen($rule, "r");
-		$buf = "";
+		if ($fd === false) {
+			continue;
+		}
 		while (($buf = fgets($fd)) !== FALSE) {
-			$matches = array();
-			preg_match('/sid\:([0-9]+);/i', $buf, $matches);
-			if ($sid == $matches[1]) {
+			if (preg_match('/sid\:([0-9]+);/i', $buf, $matches) && $sid == $matches[1]) {
 				preg_match('/gid\:([0-9]+);/i', $buf, $matches);
-				if (($gid == $matches[1]) ||
-				    (empty($matches[1]) && ($gid == 1))) {
+				if ($gid == ($matches[1] ?? 1)) {
 					$res = $buf;
+					fclose($fd);
 					break 2;
 				}
 			}
 		}
+		fclose($fd);
 	}
 
 	if ($res)
@@ -294,11 +297,11 @@ if ($_POST['action'] == 'loadRule') {
 
 # Check for persisted filtering of alerts log entries and populate
 # the required $filterfieldsarray when persisting filtered entries.
-if ($_POST['persist_filter'] == "yes" && !empty($_POST['persist_filter_content'])) {
+if (($_POST['persist_filter'] ?? '') === "yes" && is_string($_POST['persist_filter_content'] ?? null) &&
+    is_array($filterfieldsarray = json_decode($_POST['persist_filter_content'], true))) {
 	$filterlogentries = TRUE;
 	$persist_filter_log_entries = "yes";
-	$filterlogentries_exact_match = $_POST['persist_filter_exact_match'];
-	$filterfieldsarray = json_decode($_POST['persist_filter_content'], TRUE);
+	$filterlogentries_exact_match = $_POST['persist_filter_exact_match'] ?? false;
 }
 else {
 	$filterlogentries = FALSE;
@@ -323,7 +326,7 @@ if ($_POST['filterlogentries_submit']) {
 	// Note the order of these fields must match the order decoded from the alerts log
 	$filterfieldsarray = array();
 	$filterfieldsarray['time'] = $_POST['filterlogentries_time'] ? $_POST['filterlogentries_time'] : null;
-	if ($a_instance['ips_mode'] == 'ips_mode_inline') {
+	if (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline') {
 		if ($_POST['filterlogentries_action_drop']) {
 			$filterfieldsarray['action'] = $_POST['filterlogentries_action_drop'] ? $_POST['filterlogentries_action_drop'] : null;
 		}
@@ -854,7 +857,7 @@ $group->add(new Form_Input(
 	$filterfieldsarray['proto']
 ))->setHelp("Protocol");
 
-if ($a_instance['ips_mode'] == 'ips_mode_inline') {
+if (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline') {
 	$group->add(new Form_Checkbox(
 		'filterlogentries_action_drop',
 		'Dropped',
@@ -975,7 +978,7 @@ if ($filterlogentries && count($filterfieldsarray)) {
 <div class="panel panel-default">
 	<div class="panel-heading"><h2 class="panel-title"><?=sprintf($sectitle)?></h2></div>
 	<div class="panel-body table-responsive">
-	<?php if ($a_instance['ips_mode'] == 'ips_mode_inline' || $a_instance['block_drops_only'] == 'on') : ?>
+	<?php if (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline' || ($a_instance['block_drops_only'] ?? '') == 'on') : ?>
 		<div class="content table-responsive">
 			<span class="text-info"><b><?=gettext('Note: ');?></b><?=gettext('Alerts triggered by DROP rules that resulted in dropped (blocked) packets are shown with ');?>
 			<span class="text-danger"><?=gettext('highlighted ');?></span><?=gettext('rows below.');?><span>
@@ -1019,39 +1022,21 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 
 		$fd = fopen("{$g['tmp_path']}/alerts_suricata{$suricata_uuid}", "r");
 		$buf = "";
-		while (($buf = fgets($fd)) !== FALSE) {
-			$fields = array();
-			$tmp = array();
+		while ($fd !== false && ($buf = fgets($fd)) !== FALSE) {
+			$fields = suricata_log_header($buf);
+			if ($fields === null) {
+				continue;
+			}
+			$event_tm = $fields['time'];
 			$decoder_event = FALSE;
 
-			// Drop any invalid line read from the log excerpt
-			if (empty(trim($buf)))
-				continue;
-
-			/**************************************************************/
-			/* Parse alert log entry to find the parts we want to display */
-			/**************************************************************/
-
-			// Field 0 is the event timestamp
-			$fields['time'] = substr($buf, 0, strpos($buf, '  '));
-
 			// Field 1 is the rule action (value is '**' when mode is not inline IPS or 'block-drops-only')
-			if (($a_instance['ips_mode'] == 'ips_mode_inline'  || $a_instance['block_drops_only'] == 'on') && preg_match('/\[([A-Z]+)\]\s/i', $buf, $tmp)) {
+			if ((($a_instance['ips_mode'] ?? '') == 'ips_mode_inline'  || ($a_instance['block_drops_only'] ?? '') == 'on') && preg_match('/\[([A-Z]+)\]\s/i', $buf, $tmp)) {
 				$fields['action'] = trim($tmp[1]);
 			}
 			else {
 				$fields['action'] = null;
 			}
-
-			// The regular expression match below returns an array as follows:
-			// [2] => GID, [3] => SID, [4] => REV, [5] => MSG, [6] => CLASSIFICATION, [7] = PRIORITY
-			preg_match('/\[\*{2}\]\s\[((\d+):(\d+):(\d+))\]\s(.*)\[\*{2}\]\s\[Classification:\s(.*)\]\s\[Priority:\s(\d+)\]\s/', $buf, $tmp);
-			$fields['gid'] = trim($tmp[2]);
-			$fields['sid'] = trim($tmp[3]);
-			$fields['rev'] = trim($tmp[4]);
-			$fields['msg'] = trim($tmp[5]);
-			$fields['class'] = trim($tmp[6]);
-			$fields['priority'] = trim($tmp[7]);
 
 			// The regular expression match below looks for the PROTO, SRC and DST fields
 			// and returns an array as follows:
@@ -1084,32 +1069,21 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 				$fields['dport'] = gettext("n/a");
 			}
 
-			// Create a DateTime object from the event timestamp that
-			// we can use to easily manipulate output formats.
-			try {
-				$event_tm = date_create_from_format("m/d/Y-H:i:s.u", $fields['time']);
-			} catch (Exception $e) {
-				logger(LOG_WARNING, localize_text("found invalid timestamp entry in current alerts.log, the line will be ignored and skipped."), LOG_PREFIX_PKG_SURICATA);
-				continue;
-			}
-
 			// Check the 'CATEGORY' field for the text "(null)" and
 			// substitute "Not Assigned".
 			if ($fields['class'] == "(null)")
 				$fields['class'] = gettext("Not Assigned");
 
-			// PHP date_format issues a bogus warning even though $event_tm really is an object
-			// Suppress it with @
-			@$fields['time'] = date_format($event_tm, "m/d/Y") . " " . date_format($event_tm, "H:i:s");
+			$fields['time'] = date_format($event_tm, "m/d/Y H:i:s");
 
 			if ($filterlogentries && !suricata_match_filter_field($fields, $filterfieldsarray, $filterlogentries_exact_match)) {
 				continue;
 			}
 
 			/* Time */
-			@$alert_time = date_format($event_tm, "H:i:s");
+			$alert_time = date_format($event_tm, "H:i:s");
 			/* Date */
-			@$alert_date = date_format($event_tm, "m/d/Y");
+			$alert_date = date_format($event_tm, "m/d/Y");
 			/* Description */
 			$alert_descr = $fields['msg'];
 			$alert_descr_url = urlencode($fields['msg']);
@@ -1119,7 +1093,7 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 			$alert_proto = $fields['proto'];
 
 			/* Action */
-			if (isset($fields['action']) && $a_instance['blockoffenders'] == 'on' && ($a_instance['ips_mode'] == 'ips_mode_inline' || $a_instance['block_drops_only'] == 'on')) {
+			if (isset($fields['action']) && $a_instance['blockoffenders'] == 'on' && (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline' || ($a_instance['block_drops_only'] ?? '') == 'on')) {
 
 				switch ($fields['action']) {
 
@@ -1129,7 +1103,7 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 							$alert_action = '<i class="fa-solid fa-thumbs-down icon-pointer text-danger text-center" title="';
 							$alert_action .= gettext("Rule action is User-Forced to DROP. Click to force a different action for this rule.");
 						}
-						elseif ($a_instance['ips_mode'] == 'ips_mode_inline' && isset($rejectsid[$fields['gid']][$fields['sid']])) {
+						elseif (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline' && isset($rejectsid[$fields['gid']][$fields['sid']])) {
 							$alert_action = '<i class="fa-regular fa-hand icon-pointer text-warning text-center" title="';
 							$alert_action .= gettext("Rule action is User-Forced to REJECT. Click to force a different action for this rule.");
 						}
@@ -1145,7 +1119,7 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 				$alert_action .= '" onClick="toggleAction(\'' . $fields['gid'] . '\', \'' . $fields['sid'] . '\');"</i>';
 			}
 			else {
-				if ($a_instance['blockoffenders'] == 'on' && ($a_instance['ips_mode'] == 'ips_mode_inline' || $a_instance['block_drops_only'] == 'on')) {
+				if ($a_instance['blockoffenders'] == 'on' && (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline' || ($a_instance['block_drops_only'] ?? '') == 'on')) {
 					$alert_action = '<i class="fa-solid fa-exclamation-triangle icon-pointer text-warning text-center" title="' . gettext("Rule action is ALERT.");
 					$alert_action .= '" onClick="toggleAction(\'' . $fields['gid'] . '\', \'' . $fields['sid'] . '\');"</i>';
 				}
@@ -1261,7 +1235,7 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 
 			/* Add icon for toggling rule action if applicable to current mode */
 			if ($a_instance['blockoffenders'] == 'on') {
-				if ($a_instance['block_drops_only'] == 'on' || $a_instance['ips_mode'] == 'ips_mode_inline') {
+				if (($a_instance['block_drops_only'] ?? '') == 'on' || ($a_instance['ips_mode'] ?? '') == 'ips_mode_inline') {
 					$sid_action_link = "<i class=\"fa-regular fa-pen-to-square icon-pointer text-info\" onClick=\"toggleAction('{$fields['gid']}', '{$fields['sid']}');\"";
 					$sid_action_link .= ' title="' . gettext("Click to force a different action for this rule.") . '"></i>';
 					if (isset($alertsid[$fields['gid']][$fields['sid']])) {
@@ -1306,7 +1280,9 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 			$counter++;
 		}
 		unset($fields, $buf, $tmp);
-		fclose($fd);
+		if ($fd !== false) {
+			fclose($fd);
+		}
 		unlink_if_exists("{$g['tmp_path']}/alerts_suricata{$suricata_uuid}");
 	}
 }
@@ -1339,7 +1315,7 @@ if (file_exists("{$suricatalogdir}suricata_{$if_real}{$suricata_uuid}/alerts.log
 						<input type="radio" form="formalert" name="ruleActionOptions" id="action_drop" value="action_drop"> <span class = "label label-danger">DROP</span>
 					</label>
 
-			<?php if ($a_instance['ips_mode'] == 'ips_mode_inline' && $a_instance['blockoffenders'] == 'on') : ?>
+			<?php if (($a_instance['ips_mode'] ?? '') == 'ips_mode_inline' && $a_instance['blockoffenders'] == 'on') : ?>
 					<label class="radio-inline">
 						<input type="radio" form="formalert" name="ruleActionOptions" id="action_reject" value="action_reject"> <span class = "label label-warning">REJECT</span>
 					</label>
