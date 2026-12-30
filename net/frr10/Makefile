@@ -24,14 +24,14 @@ post-patch:
 	@${REINPLACE_CMD} -e 's|/etc/frr|${ETCDIR}|g' \
 		-e 's|/usr/bin|${PREFIX}/bin|g' \
 		${WRKSRC}/tools/frr-reload.py
-	@${REINPLACE_CMD} -e 's|/etc/frr|${ETCDIR}|g' \
+	@${REINPLACE_CMD} -e 's|/etc/frr/support_bundle_commands.conf|${DATADIR}/support_bundle_commands.conf|g' \
 		${WRKSRC}/tools/generate_support_bundle.py
 
 do-install:
-	${MKDIR} ${STAGEDIR}${ETCDIR}
+	${MKDIR} ${STAGEDIR}${DATADIR}
 	${INSTALL_SCRIPT} ${WRKSRC}/tools/frr-reload.py ${STAGEDIR}${PREFIX}/sbin/
 	${INSTALL_SCRIPT} ${WRKSRC}/tools/generate_support_bundle.py ${STAGEDIR}${PREFIX}/sbin/
-	${INSTALL_DATA} ${WRKSRC}/tools/etc/frr/support_bundle_commands.conf ${STAGEDIR}${ETCDIR}/
+	${INSTALL_DATA} ${WRKSRC}/tools/etc/frr/support_bundle_commands.conf ${STAGEDIR}${DATADIR}/
 .else
 
 LIB_DEPENDS=	libcares.so:dns/c-ares \

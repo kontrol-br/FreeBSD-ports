@@ -1,3 +1,4 @@
+PORTREVISION=	1
 COMMENT=	Provide configuration reload functionality for FRR
 
 PYTHONTOOLS=		yes
