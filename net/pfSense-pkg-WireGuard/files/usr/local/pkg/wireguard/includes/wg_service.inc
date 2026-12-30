@@ -56,6 +56,19 @@ if (isset($argv[1])) {
 	$serialize = (isset($argv[2]) && strtolower($argv[2]) == 'serialize');
 
 	switch (strtolower($argv[1])) {
+		case 'post-install':
+			// Wait outside the package transaction, then read the committed settings.
+			sleep(2);
+			wg_globals();
+			if (!is_platform_booting() && wg_is_service_enabled() &&
+			    !empty(wg_get_enabled_tunnels()) && !wg_is_service_running()) {
+				$ret_code = wg_service_cli_start(false);
+				if ($ret_code !== 0) {
+					syslog(LOG_WARNING, "WireGuard: service start after install failed");
+				}
+			}
+			break;
+
 		case 'boot-monitors':
 			$ret_code = wg_restore_boot_monitors();
 			break;

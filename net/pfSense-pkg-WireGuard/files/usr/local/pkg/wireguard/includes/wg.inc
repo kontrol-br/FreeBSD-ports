@@ -766,6 +766,16 @@ function wg_resync() {
 		wg_destroy_tunnels();
 	}
 
+	// A package upgrade removes the previous service and its interfaces.
+	// Only restore configured, enabled tunnels on a running system.
+	if (!empty($g['wireguard_installing']) && !is_platform_booting() &&
+	    wg_is_service_enabled() && !empty(wg_get_enabled_tunnels()) &&
+	    !wg_is_service_running()) {
+		if (mwexec("/usr/sbin/daemon -f {$wgg['wg_daemon']} post-install") !== 0) {
+			syslog(LOG_WARNING, "WireGuard: could not schedule service after install");
+		}
+	}
+
 	// We definitely aren't installing at this point...
 	unset($g['wireguard_installing']);
 }
