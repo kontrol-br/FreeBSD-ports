@@ -56,6 +56,10 @@ if (isset($argv[1])) {
 	$serialize = (isset($argv[2]) && strtolower($argv[2]) == 'serialize');
 
 	switch (strtolower($argv[1])) {
+		case 'boot-monitors':
+			$ret_code = wg_restore_boot_monitors();
+			break;
+
 		case 'start':
 			$ret_code = wg_service_cli_start($serialize);
 			break;
@@ -150,7 +154,7 @@ function wg_service_cli_stop($serialize = true) {
 	}
 
 	// Need to wait here for just a second...
-	if (killbypid($wgg['pid_path'], 1) <> 0) {
+	if (wg_is_service_running() && killbypid($wgg['pid_path'], 1) <> 0) {
 		$ret_code |= WG_ERROR_SVC_STOP;
 		wg_service_parse_errors($ret_code, $serialize);
 	}
@@ -220,7 +224,10 @@ function wg_service_cli_start($serialize = true) {
 	}
 
 	// Register the service environment and lock early to ensure singletons
-	wg_register_service_env(false);
+	if (!wg_register_service_env(false)) {
+		wg_service_parse_errors(WG_ERROR_SVC_RUNNING, $serialize);
+		return WG_ERROR_SVC_RUNNING;
+	}
 
 	if (is_platform_booting()) {
 		// Output during booting must be to STDERR for some reason
@@ -242,6 +249,14 @@ function wg_service_cli_start($serialize = true) {
 
 	if (is_platform_booting()) {
 		unmute_kernel_msgs();
+		wg_deregister_service_env();
+
+		if (!empty($ifs_to_build)) {
+			$pidfile = g_get('varrun_path') . '/wg-boot-monitors.pid';
+			$cmd = '/usr/sbin/daemon -f -p ' . escapeshellarg($pidfile) .
+			    " {$wgg['wg_daemon']} boot-monitors";
+			mwexec($cmd);
+		}
 
 		fwrite(STDERR, "{$s(gettext('done.'))}\n");
 
@@ -272,6 +287,11 @@ function wg_service_cli_start($serialize = true) {
 		return 1;
 	}
 
+	// The session leader owns the daemon lock before starting helpers.
+	if (!wg_register_service_env(false)) {
+		return WG_ERROR_SVC_START;
+	}
+
 	// The second fork...
 	$newpid = pcntl_fork();
 
@@ -281,13 +301,11 @@ function wg_service_cli_start($serialize = true) {
 		return 1;
 	} elseif ($newpid) {
 		// Reap the child process below...
-		pcntl_waitpid($newpid, $status);
-
-		// Boilerplate if we want to trap service ret codes and halt...
-		$ret_code = pcntl_wexitstatus($status);
-
-		if ($ret_code <> 0) {
-			return $ret_code;
+		$waited = pcntl_waitpid($newpid, $status);
+		if ($waited !== $newpid || !pcntl_wifexited($status) ||
+		    pcntl_wexitstatus($status) !== 0) {
+			// Tunnel supervision must survive an ancillary service failure.
+			syslog(LOG_WARNING, "WireGuard: extra service setup failed");
 		}
 
 		// Move on to the actual daemon
@@ -296,6 +314,11 @@ function wg_service_cli_start($serialize = true) {
 		// We shouldn't be here...
 		return 0;
 	} else {
+		// Drop only this child's copy. LOCK_UN would release the parent lock.
+		global $h_lock;
+		fclose($h_lock);
+		$h_lock = null;
+
         // Now we can enable any WireGuard gateways
         wg_gateways_set_enable(true);
 
@@ -307,6 +330,88 @@ function wg_service_cli_start($serialize = true) {
 
 	// We shouldn't be here...
 	return 1;
+}
+
+// A simultaneous WAN reload can rebuild dpinger while a WG address is absent.
+// Wait outside the boot path, then fill gaps without resetting unrelated peers.
+function wg_restore_boot_monitors() {
+	for ($i = 0; $i < 180; $i++) {
+		clearstatcache();
+		if (!is_platform_booting()) {
+			break;
+		}
+		sleep(1);
+	}
+	if ($i === 180) {
+		syslog(LOG_WARNING, "WireGuard: boot still active, skipping gateway check");
+		return 1;
+	}
+
+	foreach ([2, 4, 8] as $delay) {
+		sleep($delay);
+		clearstatcache();
+		wg_globals();
+		if (!wg_is_service_enabled()) {
+			return 0;
+		}
+		wg_restore_missing_monitors();
+	}
+	return 0;
+}
+
+function wg_restore_missing_monitors() {
+	$tunnels = wg_get_configured_ifs();
+	$running = running_dpinger_processes();
+	$targets = [];
+	foreach ($running as $proc) {
+		if (isvalidpid($proc['pidfile'])) {
+			$targets[] = $proc['targetip'];
+		}
+	}
+
+	foreach (return_gateways_array() as $name => $gateway) {
+		$if = $gateway['interface'];
+		$target = $gateway['monitor'] ?? '';
+		if (!in_array($if, $tunnels, true) || !isset($gateway['name']) ||
+		    $gateway['name'] !== $name || isset($gateway['disabled']) ||
+		    isset($gateway['monitor_disable']) || isset($gateway['inactive']) ||
+		    isset($running[$name]) || !is_ipaddr($target) ||
+		    in_array($target, $targets, true)) {
+			continue;
+		}
+
+		if ($gateway['ipprotocol'] == 'inet' && is_ipaddrv4($target)) {
+			$src = find_interface_ip($if, true);
+			if (!is_ipaddrv4($src) || $src == '0.0.0.0') {
+				continue;
+			}
+		} elseif ($gateway['ipprotocol'] == 'inet6' && is_ipaddrv6($target)) {
+			if (is_linklocal($target)) {
+				if (get_ll_scope($target) == '') {
+					$gateway['monitor'] .= '%' . $if;
+				}
+				$src = find_interface_ipv6_ll($if, true);
+			} else {
+				$src = find_interface_ipv6($if, true);
+			}
+			if (!is_ipaddrv6($src) || $src == '::') {
+				continue;
+			}
+		} else {
+			continue;
+		}
+
+		$gateway['gwifip'] = $src;
+		if (isset(running_dpinger_processes()[$name])) {
+			continue;
+		}
+		if (start_dpinger($gateway) === 0) {
+			$targets[] = $target;
+			syslog(LOG_NOTICE, "WireGuard: started missing gateway monitor " . $name);
+		} else {
+			syslog(LOG_WARNING, "WireGuard: could not start gateway monitor " . $name);
+		}
+	}
 }
 
 // This is where we restart any extra services
@@ -337,7 +442,9 @@ function wg_service_daemon() {
 	$esa = fn($s) => escapeshellarg($s);
 
 	// Re-register the service environment
-	wg_register_service_env(true);
+	if (!wg_register_service_env(true)) {
+		return;
+	}
 
 	// Now that we are properly daemonized, register the service signal handlers
 	wg_register_daemon_sig_handler();
@@ -372,36 +479,41 @@ function wg_service_daemon() {
 function wg_deregister_service_env() {
 	global $h_lock, $wgg;
 
-	if (!is_null($h_lock)) {
-		// Attempt to release exclusive lock
-		@flock($h_lock, LOCK_UN);
-
-		// Attempt to close file handler
-		@fclose($h_lock);
+	if (is_resource($h_lock)) {
+		if (fstat($h_lock)['ino'] === @fileinode($wgg['pid_path'])) {
+			unlink_if_exists($wgg['pid_path']);
+		}
+		fclose($h_lock);
+		$h_lock = null;
 	}
-
-	// Attempt to delete PID file
-	unlink_if_exists($wgg['pid_path']);
 }
 
 function wg_register_service_env($close_fdio = false) {
 	global $h_lock, $wgg;
 
-	wg_deregister_service_env();
-
-	if ($h_lock = fopen($wgg['pid_path'], 'a+')) {
-		flock($h_lock, LOCK_EX);
-		ftruncate($h_lock, 0);
-		fseek($h_lock, 0, 0);
-		fwrite($h_lock, getmypid());
-		fflush($h_lock);
+	if (!is_resource($h_lock)) {
+		// Close on exec: dpinger and other commands must never keep this lock.
+		$h_lock = @fopen($wgg['pid_path'], 'c+e');
+		if (!$h_lock || !flock($h_lock, LOCK_EX | LOCK_NB)) {
+			if (is_resource($h_lock)) {
+				fclose($h_lock);
+			}
+			$h_lock = null;
+			return false;
+		}
 	}
-
+	$pid = (string)getmypid();
+	if (!ftruncate($h_lock, 0) || !rewind($h_lock) ||
+	    fwrite($h_lock, $pid) !== strlen($pid) || !fflush($h_lock)) {
+		wg_deregister_service_env();
+		return false;
+	}
 	if ($close_fdio) {
 		fclose(STDIN);
 		fclose(STDOUT);
 		fclose(STDERR);
 	}
+	return true;
 }
 
 function wg_register_daemon_sig_handler() {
@@ -463,26 +575,18 @@ function wg_is_cli() {
 
 // Checks if the service is running
 function wg_is_service_running() {
-	global $wgg;
+	global $wgg, $h_lock;
 
-	if (!($h_lock = @fopen($wgg['pid_path'], 'r')) || !file_exists($wgg['pid_path'])) {
+	// A lock alone can belong to an unrelated descendant of an old start.
+	$pid = trim((string)@file_get_contents($wgg['pid_path']));
+	if (!ctype_digit($pid) || (int)$pid <= 1 || !posix_kill((int)$pid, 0)) {
 		return false;
 	}
-
-	$not_running = flock($h_lock, LOCK_EX | LOCK_NB, $wouldblock);
-
-	if ($not_running) {
-		flock($h_lock, LOCK_UN);
+	if (is_resource($h_lock) && (int)$pid === getmypid()) {
+		return true;
 	}
-
-	$pid = fgets($h_lock);
-
-	fclose($h_lock);
-
-	// Another trick to test if a process is running
-	$sig_test = posix_kill($pid, 0);
-
-	return (!$not_running || $wouldblock || $sig_test);
+	$comm = trim((string)exec('/bin/ps -p ' . (int)$pid . ' -o comm='));
+	return $comm === basename($wgg['php_wg']);
 }
 
 ?>
